@@ -1,0 +1,158 @@
+# marketcast station config — one network feed, many localized markets.
+# Relative media paths are under media_root. "{market}" is replaced by each market's id.
+
+media_root: /media        # env MEDIA_ROOT overrides
+data_dir: /data           # state + as-run logs        (env DATA_DIR)
+output_dir: /hls          # HLS output, one dir/market (env HLS_DIR)
+
+http:
+  host: 0.0.0.0
+  port: 8080
+  token: null             # optional automation key for scripts: "Authorization: Bearer <key>" (or env API_TOKEN)
+  token_role: operator    # what the key may do: viewer | operator (cues) | editor | admin
+                          # People sign in with their own accounts (Users tab / "marketcast users").
+
+source:
+  type: icecast           # icecast | livewire | ffmpeg (anything ffmpeg opens; cues via GPIO/API)
+  urls:                   # first is primary; the rest are tried in order on failure. env SOURCE_URL overrides
+    - http://channelq-origin.example.net:8000/channelq
+  fire_initial_cue: false # don't act on a cue that was already in StreamTitle when we connected
+
+# --- Livewire / AES67 from the satellite receiver instead of Icecast:
+# source:
+#   type: livewire
+#   channel: 1234          # Livewire channel -> 239.192.4.210:5004   (or: address: 239.192.4.210)
+#   backup_channels: [1235]
+#   interface: 10.10.1.20  # IP of this host's NIC on the Livewire VLAN (multicast join)
+#   encoding: L24          # L24 (Livewire standard / AES67) or L16
+#   channels: 2
+#   timeout_s: 3           # no packets this long -> rejoin / try backup
+# engine:
+#   prebuffer_s: 0.5       # LAN audio: a much smaller jitter buffer than Icecast needs
+
+# --- Satellite receiver relays -> cues, via an Axia GPIO node (LWRP, TCP 93).
+# Works with either source type; the cue is stamped onto the audio received at that instant.
+# The receiver PULSES its relays, so every rule acts on the closure (`when: closed`).
+# Run one config (one container) per syndicator feed: each gets its own source and relay map.
+# Use `when:` not `on:` (YAML reads a bare `on` as true).
+# gpio:
+#   host: 10.10.1.50
+#   password: ""
+#   debounce_ms: 250       # contact bounce within this window is one pulse
+#   map:
+#     # 0) start pulse only, no rejoin (current syndicator): break length comes from the
+#     #    clock slot's duration_s, else mix.default_break_s
+#     # - { port: 1, pin: 1, when: closed, action: break_start }
+#     # A) separate start and rejoin pulses
+#     - { port: 1, pin: 1, when: closed, action: break_start }   # optional: break_id: A
+#     - { port: 1, pin: 2, when: closed, action: break_end }
+#     - { port: 1, pin: 3, when: closed, action: legal_id }
+#     - { port: 1, pin: 4, when: closed, action: liner }
+#     # B) no rejoin pulse: each relay means a break of fixed length
+#     # - { port: 1, pin: 1, when: closed, action: break_start, duration: 60 }
+#     # - { port: 2, pin: 1, when: closed, action: break_start, duration: 120 }
+#     # C) one relay pulses at both the start and the end of the break
+#     # - { port: 1, pin: 1, when: closed, action: break_toggle, duration: 180 }   # duration = safety cap
+
+engine:
+  # expect_rejoin: false  # does this feed end its own breaks? Guessed from the trigger/GPIO map
+  #                       # (any break_end / break_toggle rule); set it to be explicit.
+  block_ms: 50
+  prebuffer_s: 2.0        # network jitter buffer (adds this much latency)
+  max_buffer_s: 8.0
+  cue_offset_ms: 0        # nudge all cue timing (+ later / - earlier) if the network's cues run early/late
+
+# Metadata -> action. First match wins; regex against StreamTitle by default.
+# Optional tokens anywhere in the text are understood: id=<break id> dur=<seconds> cat=<liner category>
+# e.g.  "BREAK_START id=B dur=120"  "BREAK_END"  "LEGAL_ID"  "LINER cat=weather"
+triggers:
+  - { match: '^\s*(BREAK_START|SPOTBREAK)\b', action: break_start }
+  - { match: '^\s*(BREAK_END|REJOIN)\b',      action: break_end }
+  - { match: '^\s*(LEGAL_ID|STATION_ID)\b',    action: legal_id }
+  - { match: '^\s*(LINER|SWEEPER)\b',          action: liner }
+
+cache:
+  budget_mb: 2048         # decoded audio kept in RAM (int16 48k stereo ~ 11 MB per minute)
+  workers: 2
+  normalize_lufs: null    # e.g. -16 to loudness-normalize every local file on load
+
+hls:                      # matches the Audacy S3 reference streams the 5950s already take
+  mode: packed_aac        # packed ADTS .aac segments + our own playlist writer
+  codec: aac              # AAC-LC
+  bitrate: 128k
+  sample_rate: 48000
+  channels: 2
+  segment_s: 6            # EXT-X-TARGETDURATION 6
+  list_size: 15           # segments in the playlist (90 s window)
+  keep_extra: 5           # old segments kept on disk after leaving the playlist
+  start_offset: 0         # EXT-X-START:TIME-OFFSET=0,PRECISE=YES  (null to omit)
+  metadata: true          # JSON now-playing in each #EXTINF title
+  segment_dir: segments   # -> /hls/<market>/segments/segment-<seq>.aac
+  # mode: ffmpeg          # alternative: ffmpeg's own HLS muxer (MPEG-TS/fMP4 segments); see output.py
+
+# ---------------------------------------------------------------- program clocks
+# A break slot is matched when the network fires break_start within window_s of
+# the slot time (or by id= if the network sends one and the slot has `id`).
+# duration_s = how long the network break lasts. It is what ends the break when the
+# feed sends no rejoin (relay or BREAK_END); with a rejoin it is a safety cap.
+clocks:
+  standard:
+    breaks:
+      - { name: A, at: "15:00", id: A, duration_s: 120, items: [{category: spots, count: 4}] }
+      - { name: B, at: "30:00", id: B, duration_s: 120, items: [{category: spots, count: 3}, {category: promos, count: 1}] }
+      - { name: C, at: "45:00", id: C, duration_s: 120, items: [{category: spots, count: 4}] }
+      - { name: TOH, at: "58:00", id: TOH, duration_s: 70, legal_id: end, items: [{category: spots, count: 2}] }
+  light:
+    breaks:
+      - { name: A, at: "20:00", id: A, duration_s: 60, items: [{category: spots, count: 2}] }
+      - { name: TOH, at: "58:00", id: TOH, duration_s: 40, legal_id: end, items: [{category: spots, count: 1}] }
+
+schedule:
+  default: standard
+  rules:
+    - { days: weekends, hours: "0-23", clock: light }
+    - { days: weekdays, hours: "0-4",  clock: light }
+
+# ---------------------------------------------------------------- per-market defaults
+market_defaults:
+  timezone: America/New_York
+  categories:
+    liners:    { path: "{market}/liners", mode: shuffle }
+    legal_ids: { path: "{market}/legal_ids" }
+    spots:     { path: "{market}/spots" }
+    promos:    { path: ["{market}/promos", "_shared/promos"], mode: shuffle }
+    fill:      { path: ["{market}/fill", "_shared/fill"], mode: shuffle }   # plays when local spots run short
+    fallback:  { path: ["{market}/fallback", "_shared/fallback"], mode: shuffle }  # plays if the network feed dies
+  traffic_dir: "{market}/traffic"      # optional daily logs YYYY-MM-DD.csv override clock rotations
+  mix:
+    duck_db: -12          # network level under liners / IDs
+    duck_ms: 250          # duck ramp time
+    duck_lead_ms: 150     # start ducking this long before the liner
+    fade_ms: 60           # network <-> local break crossfade
+    liner_db: 0
+    legal_id_db: 0
+    spot_db: 0
+    fill_db: -6
+    break_end_policy: cut # cut = rejoin network exactly on cue | finish = let the current spot end first
+    max_break_s: 360      # safety: rejoin if no break end ever arrives
+    default_break_s: null # break length when neither the cue nor the clock slot gives one
+    rejoin_after_spots: false  # true = rejoin network as soon as the local spots finish (no fill)
+    toggle_holdoff_s: 60  # break_toggle: a pulse this soon after a timed-out break is its late end, not a new break
+  legal_id_failsafe:
+    enabled: true         # if no legal ID aired from :55 to :02, fire one over the network at :02
+    deadline: "02:00"
+    window_before: "05:00"
+  fallback:
+    after_s: 10
+
+# ---------------------------------------------------------------- markets
+# Short form; anything from market_defaults can be overridden per market.
+# For 45 markets you can instead put one file per market in markets_dir.
+markets:
+  - { id: kabc, name: "KABC Los Angeles", timezone: America/Los_Angeles }
+  - { id: wxyz, name: "WXYZ Detroit",     timezone: America/Detroit }
+  - id: kdal
+    name: "KDAL Dallas"
+    timezone: America/Chicago
+    mix: { duck_db: -9, break_end_policy: finish }
+# markets_dir: markets.d

@@ -1,0 +1,903 @@
+/* marketcast web UI — no build step, no dependencies. */
+"use strict";
+
+// ------------------------------------------------------------------ state
+const S = {
+  session: null,
+  doc: null,        // /api/config response (server copy)
+  cfg: null,        // working copy of the user config
+  dirty: false,
+  status: null,
+  tab: "status",
+  clock: null,      // selected clock name
+  timer: null,
+  marketFilter: "",
+};
+const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+const DAY_ALIASES = { weekdays: DAYS.slice(0, 5), weekends: DAYS.slice(5), daily: DAYS, all: DAYS };
+const ACTION_LABEL = { break_start: "Break start", break_end: "Rejoin (break end)", break_toggle: "Break start/end (toggle)",
+  legal_id: "Legal ID", liner: "Liner" };
+
+// ------------------------------------------------------------------ utils
+const $ = (s, r = document) => r.querySelector(s);
+function h(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "class") e.className = v;
+    else if (k === "style") e.style.cssText = v;
+    else if (k in e && k !== "list") e[k] = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat(9)) if (k != null && k !== false) e.append(k instanceof Node ? k : document.createTextNode(k));
+  return e;
+}
+const clone = (o) => JSON.parse(JSON.stringify(o ?? null));
+function prune(o) {               // drop empty {} / [] / null so "visited a tab" never counts as a change
+  if (Array.isArray(o)) return o.map(prune);
+  if (o && typeof o === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(o)) {
+      const p = prune(v);
+      if (p == null || (typeof p === "object" && !Array.isArray(p) && !Object.keys(p).length) || (Array.isArray(p) && !p.length)) continue;
+      out[k] = p;
+    }
+    return out;
+  }
+  return o;
+}
+const same = (a, b) => JSON.stringify(prune(a)) === JSON.stringify(prune(b));
+const pad = (n) => String(n).padStart(2, "0");
+function fmtMMSS(sec) { if (sec == null || sec === "") return ""; sec = Math.round(+sec); return `${pad(Math.floor(sec / 60))}:${pad(sec % 60)}`; }
+function fmtLen(sec) { if (sec == null || sec === "") return ""; sec = Math.round(+sec); return `${Math.floor(sec / 60)}:${pad(sec % 60)}`; }
+function parseTime(v) {           // "15:00" | "15" | 15 -> seconds into hour
+  if (v == null || v === "") return null;
+  if (typeof v === "number") return v >= 60 ? Math.round(v) : Math.round(v * 60);  // >= 60: YAML base-60 "45:00"
+  const p = String(v).trim().split(":");
+  if (p.some((x) => x === "" || isNaN(+x))) return NaN;
+  return p.length === 1 ? +p[0] * 60 : +p[0] * 60 + +p[1];
+}
+function parseLen(v) {            // "2:00" | "120" -> seconds
+  if (v == null || String(v).trim() === "") return null;
+  const s = String(v).trim();
+  if (s.includes(":")) { const [m, x] = s.split(":"); if (isNaN(+m) || isNaN(+x)) return NaN; return +m * 60 + +x; }
+  return isNaN(+s) ? NaN : +s;
+}
+function getPath(o, path) { return path.reduce((a, k) => (a == null ? undefined : a[k]), o); }
+function setPath(o, path, v) {
+  let cur = o;
+  for (const k of path.slice(0, -1)) { if (cur[k] == null || typeof cur[k] !== "object") cur[k] = {}; cur = cur[k]; }
+  const last = path[path.length - 1];
+  if (v === undefined || v === "" || v === null) delete cur[last]; else cur[last] = v;
+}
+function dflt(path) { return getPath(S.doc?.defaults || {}, path); }
+function toast(msg, ms = 3500) {
+  const t = $("#toast"); t.textContent = msg; t.classList.remove("hidden");
+  clearTimeout(t._t); t._t = setTimeout(() => t.classList.add("hidden"), ms);
+}
+function modal(title, body, buttons, wide = false) {
+  return new Promise((resolve) => {
+    const box = $("#modalbox"); box.classList.toggle("wide", wide); box.replaceChildren(
+      h("h3", {}, title), typeof body === "string" ? h("div", {}, body) : body,
+      h("div", { class: "btns" }, buttons.map((b) => h("button", { class: b.cls || "", onclick: () => { close(); resolve(b.value); } }, b.label))));
+    const m = $("#modal"); m.classList.remove("hidden");
+    function close() { m.classList.add("hidden"); }
+  });
+}
+
+async function ask(title, text, okLabel = "OK", danger = false) {
+  return !!(await modal(title, text, [{ label: "Cancel", value: 0, cls: "ghost" }, { label: okLabel, value: 1, cls: danger ? "danger" : "primary" }]));
+}
+async function askText(title, label, value = "") {
+  const i = h("input", { value, style: "width:100%", onkeydown: (e) => { if (e.key === "Enter") i.closest(".modal").querySelector("button.primary").click(); } });
+  setTimeout(() => { i.focus(); i.select(); }, 0);
+  const ok = await modal(title, h("label", { class: "f wide" }, label, i), [{ label: "Cancel", value: 0, cls: "ghost" }, { label: "OK", value: 1, cls: "primary" }]);
+  return ok ? i.value.trim() : null;
+}
+const RANK = { viewer: 0, operator: 1, editor: 2, admin: 3 };
+const can = (role) => !!S.session?.user && RANK[S.session.user.role] >= RANK[role];
+const XRW = { "X-Requested-With": "marketcast" };   // the server refuses cookie POSTs without it (CSRF)
+
+async function api(path, opts = {}) {
+  const headers = { "Content-Type": "application/json", ...XRW };
+  const r = await fetch(path, { ...opts, headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
+  if (r.status === 401 && !opts.noLogin) { await signIn(); return api(path, opts); }
+  let data = null; try { data = await r.json(); } catch { /* not json */ }
+  return { ok: r.ok, status: r.status, data };
+}
+
+// ------------------------------------------------------------------ accounts
+function gate(form) { const g = $("#gate"); g.replaceChildren(form); g.classList.remove("hidden"); form.querySelector("input")?.focus(); }
+function signIn() {
+  if (S.signing) return S.signing;                  // one sign-in screen, however many requests hit 401
+  S.session = { ...(S.session || {}), user: null };
+  S.signing = new Promise((resolve) => {
+    const user = h("input", { autocomplete: "username", placeholder: "Username", required: true });
+    const pass = h("input", { type: "password", autocomplete: "current-password", placeholder: "Password", required: true });
+    const err = h("p", { class: "err" });
+    const btn = h("button", { class: "primary", type: "submit" }, "Sign in");
+    gate(h("form", { onsubmit: async (e) => {
+      e.preventDefault(); btn.disabled = true; err.textContent = "";
+      const r = await api("/api/login", { method: "POST", body: { username: user.value.trim(), password: pass.value }, noLogin: true });
+      btn.disabled = false;
+      if (!r.ok) { err.textContent = r.data?.error || `sign-in failed (${r.status})`; pass.select(); return; }
+      pass.value = ""; $("#gate").classList.add("hidden"); S.signing = null;
+      S.session.user = r.data.user; afterSignIn(); resolve();
+    } }, h("h1", {}, "marketcast"), h("p", { class: "sub", style: "margin:0" }, "Sign in to continue."), user, pass, err, btn));
+  });
+  return S.signing;
+}
+function setupScreen() {
+  return new Promise((resolve) => {
+    const code = h("input", { placeholder: "Setup code from the server log", inputMode: "numeric", autocomplete: "one-time-code", required: true });
+    const user = h("input", { autocomplete: "username", placeholder: "Admin username", required: true });
+    const pass = h("input", { type: "password", autocomplete: "new-password", placeholder: "Password (8+ characters)", required: true });
+    const pass2 = h("input", { type: "password", autocomplete: "new-password", placeholder: "Password again", required: true });
+    const err = h("p", { class: "err" });
+    gate(h("form", { onsubmit: async (e) => {
+      e.preventDefault(); err.textContent = "";
+      if (pass.value !== pass2.value) { err.textContent = "Passwords don't match."; return; }
+      const r = await api("/api/setup", { method: "POST", noLogin: true, body: { code: code.value.trim(), username: user.value.trim(), password: pass.value } });
+      if (!r.ok) { err.textContent = r.data?.error || `failed (${r.status})`; return; }
+      $("#gate").classList.add("hidden"); S.session.user = r.data.user; S.session.setup_required = false; resolve();
+    } }, h("h1", {}, "Welcome to marketcast"),
+      h("p", { class: "sub", style: "margin:0" }, "Create the first admin account. The setup code is printed in the server log (docker compose logs marketcast)."),
+      code, user, pass, pass2, err, h("button", { class: "primary", type: "submit" }, "Create admin account")));
+  });
+}
+function applyRole() {
+  for (const a of document.querySelectorAll("#tabs a")) a.classList.toggle("hidden", !can(a.dataset.role || "viewer"));
+  const me = $("#me"); const u = S.session?.user;
+  me.classList.toggle("hidden", !u);
+  if (u) me.textContent = `${u.username} · ${u.role}`;
+}
+async function afterSignIn() {
+  applyRole();
+  if (can("editor")) await loadConfig(); else S.doc = null;
+  render(); refreshStatus();
+}
+async function meMenu() {
+  const u = S.session.user;
+  const v = await modal(u.username, h("p", { class: "sub" }, `Signed in as ${u.role}.`),
+    [{ label: "Close", value: 0, cls: "ghost" }, { label: "Change password", value: "pw" }, { label: "Sign out everywhere", value: "all" }, { label: "Sign out", value: "out", cls: "primary" }]);
+  if (v === "pw") return changePassword();
+  if (v === "out" || v === "all") {
+    if (S.dirty && !(await ask("Discard unsaved changes?", "You have changes that aren't saved.", "Sign out", true))) return;
+    await api("/api/logout", { method: "POST", body: { everywhere: v === "all" }, noLogin: true });
+    S.dirty = false; S.doc = null; $("#savebar").classList.add("hidden"); signIn();
+  }
+}
+async function changePassword() {
+  const cur = h("input", { type: "password", autocomplete: "current-password" });
+  const nw = h("input", { type: "password", autocomplete: "new-password" });
+  const nw2 = h("input", { type: "password", autocomplete: "new-password" });
+  const ok = await modal("Change password", h("div", {}, field("Current password", cur), field("New password (8+ characters)", nw), field("New password again", nw2),
+    h("p", { class: "sub" }, "Your other signed-in browsers will be signed out.")), [{ label: "Cancel", value: 0, cls: "ghost" }, { label: "Change", value: 1, cls: "primary" }]);
+  if (!ok) return;
+  if (nw.value !== nw2.value) return toast("New passwords don't match.");
+  const r = await api("/api/password", { method: "POST", body: { current: cur.value, new: nw.value } });
+  toast(r.ok ? "Password changed." : `Not changed: ${r.data?.error || r.status}`, 5000);
+}
+
+// ------------------------------------------------------------------ dirty / save
+function markDirty() {
+  S.dirty = !same(S.cfg, S.doc.config);
+  $("#savebar").classList.toggle("hidden", !S.dirty);
+  $("#issues").replaceChildren();
+  if (S.dirty) {
+    const ch = Object.keys({ ...S.cfg, ...S.doc.config }).filter((k) => !same(S.cfg[k], S.doc.config[k]));
+    $("#changed").textContent = ch.length ? `(${ch.join(", ")})` : "";
+  }
+}
+function showIssues(res) {
+  const items = [...(res.errors || []).map((e) => h("li", { class: "e" }, e)), ...(res.warnings || []).map((w) => h("li", { class: "w" }, w))];
+  if (res.ok && res.restart_needed?.length) items.push(h("li", { class: "w" }, `Needs a restart to take effect: ${res.restart_needed.join(", ")}`));
+  if (res.ok && !items.length) items.push(h("li", { class: "ok" }, "Looks good."));
+  $("#issues").replaceChildren(h("ul", {}, items));
+}
+async function validate() {
+  const r = await api("/api/config/validate", { method: "POST", body: { config: prune(S.cfg) } });
+  showIssues(r.data || { errors: ["validation request failed"] });
+  return r.data;
+}
+async function save(body = { config: prune(S.cfg) }) {
+  const check = await api("/api/config/validate", { method: "POST", body });
+  const res = check.data || {};
+  showIssues(res);
+  if (!res.ok) { toast("Not saved: fix the errors first."); return false; }
+  let restart = false;
+  if (res.restart_needed?.length) {
+    const v = await modal("Restart needed",
+      h("div", {}, h("p", {}, `These changes only take effect after the engine restarts: ${res.restart_needed.join(", ")}.`),
+        h("p", { class: "warn" }, `Restarting drops all ${S.status?.markets ?? ""} streams for a few seconds.`)),
+      [{ label: "Cancel", value: "cancel", cls: "ghost" }, { label: "Save only (apply later)", value: "save" },
+       { label: "Save & restart now", value: "restart", cls: "primary" }]);
+    if (v === "cancel") return false;
+    restart = v === "restart";
+  }
+  const r = await api("/api/config", { method: "POST", body: { ...body, restart } });
+  if (!r.ok) { showIssues(r.data || { errors: [`save failed (${r.status})`] }); return false; }
+  toast(r.data.applied === "live" ? "Saved and applied live — no interruption." :
+        r.data.applied === "restarting" ? "Saved. Restarting engine…" : `Saved (${r.data.applied}).`);
+  if (restart) { await waitForRestart(); }
+  await loadConfig();
+  render();
+  return true;
+}
+async function waitForRestart() {
+  const t0 = Date.now();
+  await new Promise((r) => setTimeout(r, 1500));
+  while (Date.now() - t0 < 60000) {
+    try { const r = await fetch("/health", { cache: "no-store" }); if (r.status === 200 || r.status === 503) { toast("Engine is back."); return; } } catch { /* down */ }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  toast("Engine did not come back within 60 s — check the container logs.", 8000);
+}
+async function loadConfig() {
+  const r = await api("/api/config");
+  if (!r.ok) { S.doc = null; return; }
+  S.doc = r.data; S.cfg = clone(r.data.config); S.dirty = false;
+  $("#savebar").classList.add("hidden");
+  normalize();
+  S.doc.config = clone(S.cfg);  // compare against the normalized form
+}
+function normalize() {
+  const c = S.cfg;
+  c.markets = (c.markets || []).map((m) => (typeof m === "object" ? m : { id: String(m) }));
+  for (const clk of Object.values(c.clocks || {})) {
+    clk.breaks = (clk.breaks || []).map((b) => {
+      const o = { ...b };
+      if (o.at != null && typeof o.at !== "string") o.at = fmtMMSS(parseTime(o.at));
+      if (o.max_duration_s != null && o.duration_s == null) { o.duration_s = o.max_duration_s; delete o.max_duration_s; }
+      if (o.legal_id === true) o.legal_id = "start";
+      o.items = (o.items || []).map((it) => (typeof it === "string" ? { category: it, count: 1 } : it));
+      return o;
+    });
+  }
+}
+
+// ------------------------------------------------------------------ field helpers
+function inp(obj, path, o = {}) {   // text/number input bound to obj at path
+  const cur = getPath(obj, path);
+  const e = h("input", {
+    class: o.cls || (o.type === "number" ? "num" : ""), type: o.type === "number" ? "text" : (o.type || "text"),
+    inputMode: o.type === "number" ? "decimal" : undefined,
+    value: o.fmt ? o.fmt(cur) : (cur ?? ""), placeholder: o.ph ?? "", title: o.title || "",
+    oninput: (ev) => {
+      const raw = ev.target.value;
+      let v = raw.trim() === "" ? undefined : raw;
+      if (v !== undefined && o.parse) v = o.parse(raw);
+      else if (v !== undefined && o.type === "number") v = isNaN(+raw) ? NaN : +raw;
+      const bad = typeof v === "number" && isNaN(v);
+      e.classList.toggle("bad", bad);
+      if (bad) return;
+      setPath(obj, path, o.store ? o.store(v) : v);
+      markDirty(); o.after?.();
+    },
+  });
+  return e;
+}
+function field(label, control, help) { return h("label", { class: "f" }, label, control, help ? h("span", { class: "help" }, help) : null); }
+function sel(obj, path, options, o = {}) {
+  const cur = getPath(obj, path);
+  return h("select", { onchange: (ev) => { setPath(obj, path, ev.target.value === "" ? undefined : coerce(ev.target.value)); markDirty(); o.after?.(); } },
+    options.map(([v, l]) => h("option", { value: v, selected: String(cur ?? "") === String(v) }, l)));
+}
+function coerce(v) { return v === "true" ? true : v === "false" ? false : v; }
+function chk(obj, path, label, def) {
+  const cur = getPath(obj, path);
+  return h("label", { class: "chk" }, h("input", { type: "checkbox", checked: cur ?? def ?? false,
+    onchange: (ev) => { setPath(obj, path, ev.target.checked); markDirty(); } }), label);
+}
+const dfltPh = (path, suffix = "") => { const v = dflt(path); return v == null ? "" : `default ${v}${suffix}`; };
+
+// ------------------------------------------------------------------ views
+const VIEWS = {};
+
+// ---- Status
+VIEWS.status = () => {
+  const root = h("div", {}, h("h1", {}, "Status"), h("p", { class: "sub" }, "Live view of the network feed and every market. Refreshes every 2 seconds."),
+    h("div", { id: "stcards", class: "cards" }), h("div", { class: "panel" }, h("div", { class: "row" },
+      h("strong", {}, "All markets:"), can("operator") ? cueButtons(null) : h("span", { class: "muted small" }, "(manual cues need the operator role)"),
+      can("editor") ? h("button", { class: "small danger right", onclick: restartEngine }, "Restart engine") : null), ), h("div", { class: "panel", id: "sttable" }, "Loading…"));
+  refreshStatus();
+  return root;
+};
+function cueButtons(mid) {
+  const send = async (action, extra = {}) => {
+    const label = ACTION_LABEL[action] || action;
+    const who = mid || "ALL markets";
+    if (action.startsWith("break") && !mid) {
+      const v = await modal(`${label} — all markets?`, `This sends "${label}" to every market right now.`,
+        [{ label: "Cancel", value: 0, cls: "ghost" }, { label: "Send", value: 1, cls: "primary" }]);
+      if (!v) return;
+    }
+    const r = await api("/api/cue", { method: "POST", body: { action, markets: mid ? [mid] : undefined, ...extra } });
+    toast(r.ok ? `${label} → ${who}` : `Failed: ${r.data?.error || r.status}`);
+    setTimeout(refreshStatus, 300);
+  };
+  return h("div", { class: "cues" },
+    h("button", { class: "small", onclick: () => send("liner") }, "Liner"),
+    h("button", { class: "small", onclick: () => send("legal_id") }, "Legal ID"),
+    h("button", { class: "small", onclick: () => send("break_start") }, "Start break"),
+    h("button", { class: "small", onclick: () => send("break_end") }, "Rejoin"));
+}
+async function restartEngine() {
+  const v = await modal("Restart engine?", `All ${S.status?.markets ?? ""} streams drop for a few seconds while marketcast restarts.`,
+    [{ label: "Cancel", value: 0, cls: "ghost" }, { label: "Restart", value: 1, cls: "primary" }]);
+  if (!v) return;
+  const r = await api("/api/restart", { method: "POST", body: {} });
+  if (!r.ok) return toast(`Restart failed: ${r.data?.error || r.status}`);
+  toast("Restarting…"); await waitForRestart(); await loadConfig(); render();
+}
+async function refreshStatus() {
+  let st;
+  if (!S.session?.user) return;
+  try { const r = await api("/status"); if (!r.ok) return; st = r.data; } catch { return; }
+  S.status = st;
+  updateHealth();
+  if (S.tab !== "status") return;
+  const src = st.source, buf = src.buffer;
+  const card = (k, v, d, cls = "") => h("div", { class: "card" }, h("div", { class: "k" }, k), h("div", { class: "v " + cls }, v), d ? h("div", { class: "d" }, d) : null);
+  const cards = [
+    card("Network feed", src.connected ? "Connected" : "Down", `${src.type} · ${src.url || ""}`, src.connected ? "ok" : "bad"),
+    card("Buffer", buf.running ? `${buf.buffered_s.toFixed(2)} s` : "Priming", `underruns ${buf.underruns} · drift fixes ${buf.drift_corrections ?? 0}`),
+  ];
+  if (src.packets != null) cards.push(card("Livewire packets", src.packets.toLocaleString(), `lost ${src.lost_packets} · late ${src.late_packets}`));
+  if (src.last_metadata?.StreamTitle) cards.push(card("Network metadata", src.last_metadata.StreamTitle));
+  if (st.gpio) cards.push(card("GPIO node", st.gpio.connected ? "Connected" : "Down", `${st.gpio.host} · ${st.gpio.events} relay events`, st.gpio.connected ? "ok" : "bad"));
+  cards.push(card("Last cue", src.last_cue ? src.last_cue.action : "—", src.last_cue ? `${src.last_cue.raw} · ${new Date(src.last_cue.at * 1000).toLocaleTimeString()}` : ""));
+  cards.push(card("Engine", `${st.markets} markets`, `mix load ${st.mix_load_pct}% · up ${fmtUp(st.uptime_s)}`));
+  $("#stcards")?.replaceChildren(...cards);
+  const rows = st.market_status.map((m) => {
+    const mode = m.overlay ? "overlay" : m.mode;
+    const nb = m.next_breaks?.[0];
+    const enc = m.encoder;
+    return h("tr", {},
+      h("td", {}, h("strong", {}, m.name), m.name !== m.id ? h("div", { class: "muted small" }, m.id) : null),
+      h("td", { class: "mono" }, m.local_time.slice(11, 19)),
+      h("td", {}, h("span", { class: `badge ${mode}` }, mode === "overlay" ? (m.overlay.includes("id") ? "ID" : "liner") : mode)),
+      h("td", { class: "small" }, m.break ? `${m.break.slot || "unscheduled"} · ${fmtLen(m.break.elapsed_s)}${m.break.duration_s ? " / " + fmtLen(m.break.duration_s) : ""} · ${m.break_playing || ""}` : (m.overlay || "")),
+      h("td", { class: "small" }, nb ? `${nb.at.slice(0, 5)} (in ${fmtLen(nb.in_s)}) · ${nb.slot} · ${nb.length_s ? fmtLen(nb.length_s) : h("span", { class: "warn" }, "no length")}` : h("span", { class: "muted" }, "—")),
+      h("td", { class: "small" }, enc.alive ? h("span", { class: "ok" }, "● ") : h("span", { class: "bad" }, "● down "),
+        enc.media_sequence != null ? h("span", { class: "muted" }, `seq ${enc.media_sequence}`) : ""),
+      h("td", {}, h("a", { class: "small", href: `/hls/${m.id}/index.m3u8`, target: "_blank" }, "HLS")),
+      h("td", {}, can("operator") ? cueButtons(m.id) : ""));
+  });
+  $("#sttable")?.replaceChildren(h("table", {}, h("thead", {}, h("tr", {}, ["Market", "Local", "Mode", "Now", "Next break", "Encoder", "Stream", "Manual cue"].map((x) => h("th", {}, x)))),
+    h("tbody", {}, rows)));
+}
+function fmtUp(s) { const d = Math.floor(s / 86400), hh = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60); return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : `${m}m`; }
+async function updateHealth() {
+  try {
+    const r = await fetch("/health", { cache: "no-store" }); const d = await r.json();
+    $("#health .dot").className = "dot " + (d.ok ? "ok" : "bad");
+    $("#health .txt").textContent = d.ok ? "On air" : d.problems.join("; ");
+  } catch { $("#health .dot").className = "dot bad"; $("#health .txt").textContent = "Engine unreachable"; }
+}
+
+// ---- Clocks
+VIEWS.clocks = () => {
+  const c = S.cfg; c.clocks = c.clocks || {};
+  const names = Object.keys(c.clocks);
+  if (!S.clock || !c.clocks[S.clock]) S.clock = names[0] || null;
+  const sends = rejoinGuess();
+  const list = h("div", { class: "list" },
+    names.map((n) => h("button", { class: "item" + (n === S.clock ? " on" : ""), onclick: () => { S.clock = n; render(); } },
+      n, h("span", { class: "muted small" }, `${c.clocks[n].breaks?.length || 0} break${c.clocks[n].breaks?.length === 1 ? "" : "s"}`))),
+    h("button", { class: "small", onclick: addClock }, "+ New clock"));
+  const right = S.clock ? clockEditor(S.clock) : h("p", { class: "muted" }, "No clocks yet.");
+  return h("div", {}, h("h1", {}, "Program clocks"),
+    h("p", { class: "sub" }, "Where the network's breaks fall in the hour and how long each one is. When a break cue arrives, each market matches it to the nearest break here (in its own time zone) and plays that break's content."),
+    !sends ? h("div", { class: "note" }, "This feed sends no rejoin, so each break's ", h("strong", {}, "length"), " is what ends it. Breaks without a length are hatched in orange.") : null,
+    h("div", { class: "cols" }, h("div", {}, list), right));
+};
+function rejoinGuess() {
+  const c = S.cfg; const ends = ["break_end", "break_toggle"];
+  if (c.engine?.expect_rejoin != null) return !!c.engine.expect_rejoin;
+  if (c.gpio?.host) return (c.gpio.map || []).some((r) => ends.includes(r.action));
+  if ((c.source?.type || "icecast") === "icecast") return (c.triggers || dflt(["triggers"]) || []).some((r) => ends.includes(r.action));
+  return false;
+}
+async function addClock() {
+  const name = await askText("New clock", "Name (e.g. weekday, weekend, overnight)");
+  if (!name) return;
+  if (S.cfg.clocks[name]) return toast("A clock with that name already exists.");
+  S.cfg.clocks[name] = { breaks: [] }; S.clock = name; markDirty(); render();
+}
+function clockEditor(name) {
+  const clk = S.cfg.clocks[name]; clk.breaks = clk.breaks || [];
+  const cats = Object.keys({ ...(dflt(["market_defaults", "categories"]) || {}), ...(S.cfg.market_defaults?.categories || {}) });
+  const usedBy = scheduleUse(name);
+  const tl = h("div", { class: "timeline" });
+  const drawTL = () => {
+    tl.replaceChildren(...[0, 10, 20, 30, 40, 50].map((m) => h("div", { class: "tick", style: `left:${m / 60 * 100}%` }, `:${pad(m)}`)),
+      ...clk.breaks.map((b) => {
+        const t = parseTime(b.at); if (t == null || isNaN(t)) return null;
+        const len = b.duration_s;
+        return h("div", { class: "blk" + (len ? "" : " nolen"), title: `${b.name} at :${b.at} · ${len ? fmtLen(len) : "no length"}`,
+          style: `left:${t / 3600 * 100}%; width:${Math.max((len || 30) / 3600 * 100, 0.6)}%` }, b.name);
+      }));
+  };
+  drawTL();
+  const tbody = h("tbody");
+  const drawRows = () => tbody.replaceChildren(...clk.breaks.map((b, i) => breakRow(clk, b, i, cats, () => { drawTL(); }, () => { drawRows(); drawTL(); })));
+  drawRows();
+  return h("div", { class: "panel" },
+    h("div", { class: "row" }, h("h2", { style: "margin:0" }, name),
+      h("span", { class: "muted small" }, usedBy.length ? `used by: ${usedBy.join(", ")}` : "not used by the schedule"),
+      h("span", { class: "right" }),
+      h("button", { class: "small", onclick: async () => { const n = await askText("Rename clock", "New name", name); if (!n || n === name) return; renameClock(name, n); } }, "Rename"),
+      h("button", { class: "small", onclick: async () => { const n = await askText("Duplicate clock", "Name for the copy", name + "_copy"); if (!n) return; S.cfg.clocks[n] = clone(clk); S.clock = n; markDirty(); render(); } }, "Duplicate"),
+      h("button", { class: "small danger", onclick: async () => { if (usedBy.length) return toast("Remove it from the schedule first."); if (!(await ask(`Delete clock ${name}?`, "Its breaks are removed from the config when you save.", "Delete", true))) return; delete S.cfg.clocks[name]; S.clock = null; markDirty(); render(); } }, "Delete")),
+    tl,
+    h("table", {}, h("thead", {}, h("tr", {}, ["Name", "At (mm:ss)", "Length (m:ss)", "Break ID", "Match ±s", "Legal ID", "Local content", ""].map((x) => h("th", {}, x)))), tbody),
+    h("div", { class: "row", style: "margin-top:10px" },
+      h("button", { class: "small", onclick: () => { clk.breaks.push({ name: nextBreakName(clk), at: "00:00", duration_s: 120, items: [{ category: "spots", count: 2 }] }); markDirty(); drawRows(); drawTL(); } }, "+ Add break"),
+      h("button", { class: "small ghost", onclick: () => { clk.breaks.sort((a, b) => parseTime(a.at) - parseTime(b.at)); markDirty(); drawRows(); } }, "Sort by time")));
+}
+function nextBreakName(clk) { const used = new Set(clk.breaks.map((b) => b.name)); for (const c of "ABCDEFGHIJKLMNOPQRSTUVWXYZ") if (!used.has(c)) return c; return "X" + clk.breaks.length; }
+function breakRow(clk, b, i, cats, redraw, redrawAll) {
+  const items = h("div", { class: "chips" });
+  const drawItems = () => items.replaceChildren(...(b.items || []).map((it, j) => h("span", { class: "chip" },
+    h("select", { onchange: (e) => { it.category = e.target.value; markDirty(); } }, [...new Set([...cats, it.category])].map((cname) => h("option", { selected: cname === it.category }, cname))),
+    "×", h("input", { value: it.count ?? 1, oninput: (e) => { const n = parseInt(e.target.value, 10); e.target.classList.toggle("bad", !(n > 0)); if (n > 0) { it.count = n; markDirty(); } } }),
+    h("button", { class: "icon small ghost", title: "remove", onclick: () => { b.items.splice(j, 1); markDirty(); drawItems(); } }, "✕"))),
+    h("button", { class: "small ghost", onclick: () => { b.items = b.items || []; b.items.push({ category: cats.includes("spots") ? "spots" : cats[0], count: 1 }); markDirty(); drawItems(); } }, "+"));
+  drawItems();
+  return h("tr", {},
+    h("td", {}, inp(b, ["name"], { cls: "num" })),
+    h("td", {}, inp(b, ["at"], { cls: "time", ph: "mm:ss", parse: (v) => { const t = parseTime(v); return isNaN(t) || t < 0 || t >= 3600 ? NaN : t; }, store: (t) => fmtMMSS(t), after: redraw })),
+    h("td", {}, inp(b, ["duration_s"], { cls: "time", ph: "none", fmt: fmtLen, parse: (v) => { const t = parseLen(v); return t === null ? undefined : (isNaN(t) || t <= 0 ? NaN : t); }, after: redraw })),
+    h("td", {}, inp(b, ["id"], { cls: "num", ph: "—" })),
+    h("td", {}, inp(b, ["window_s"], { type: "number", ph: "300" })),
+    h("td", {}, sel(b, ["legal_id"], [["", "—"], ["start", "at start"], ["end", "at end"]])),
+    h("td", {}, items),
+    h("td", {}, h("button", { class: "icon small danger", title: "delete break", onclick: () => { clk.breaks.splice(i, 1); markDirty(); redrawAll(); } }, "✕")));
+}
+function scheduleUse(name) {
+  const s = S.cfg.schedule || {}; const out = [];
+  if (s.default === name) out.push("default");
+  (s.rules || []).forEach((r, i) => { if (r.clock === name) out.push(`rule ${i + 1}`); });
+  return out;
+}
+function renameClock(old, nw) {
+  if (S.cfg.clocks[nw]) return toast("That name is taken.");
+  const c = {}; for (const [k, v] of Object.entries(S.cfg.clocks)) c[k === old ? nw : k] = v; S.cfg.clocks = c;
+  const s = S.cfg.schedule || {}; if (s.default === old) s.default = nw;
+  for (const r of s.rules || []) if (r.clock === old) r.clock = nw;
+  S.clock = nw; markDirty(); render();
+}
+
+// ---- Schedule
+function parseDays(spec) {
+  if (spec == null) return new Set(DAYS);
+  const out = new Set();
+  for (const it of (Array.isArray(spec) ? spec : [spec])) { const k = String(it).toLowerCase(); (DAY_ALIASES[k] || [k.slice(0, 3)]).forEach((d) => out.add(d)); }
+  return out;
+}
+function parseHours(spec) {
+  if (spec == null || spec === "") return new Set([...Array(24).keys()]);
+  const out = new Set();
+  for (const part of String(Array.isArray(spec) ? spec.join(",") : spec).split(",")) {
+    const s = part.trim(); if (!s) continue;
+    if (s.includes("-")) { const [a, b] = s.split("-").map(Number); for (let x = a; x <= b; x++) out.add(x); } else out.add(+s);
+  }
+  return out;
+}
+VIEWS.schedule = () => {
+  const c = S.cfg; c.schedule = c.schedule || {}; const s = c.schedule; s.rules = s.rules || [];
+  const clocks = Object.keys(c.clocks || {});
+  const colors = Object.fromEntries(clocks.map((n, i) => [n, `var(--c${i % 6})`]));
+  const grid = h("div", { class: "grid" });
+  const drawGrid = () => {
+    const cells = [h("div", { class: "h" }), ...[...Array(24).keys()].map((x) => h("div", { class: "h" }, x))];
+    DAYS.forEach((d, di) => {
+      cells.push(h("div", { class: "d" }, d));
+      for (let hr = 0; hr < 24; hr++) {
+        const rule = s.rules.find((r) => parseDays(r.days).has(d) && parseHours(r.hours).has(hr));
+        const name = rule ? rule.clock : s.default;
+        cells.push(h("div", { title: `${d} ${pad(hr)}:00 → ${name || "no clock"}`, style: `background:${colors[name] || "transparent"};${name ? "" : "border:1px dashed var(--line)"}` }));
+      }
+    });
+    grid.replaceChildren(...cells);
+  };
+  drawGrid();
+  const tbody = h("tbody");
+  const drawRules = () => tbody.replaceChildren(...s.rules.map((r, i) => {
+    const days = parseDays(r.days);
+    return h("tr", {},
+      h("td", { class: "muted" }, i + 1),
+      h("td", {}, h("div", { class: "chips" }, DAYS.map((d) => h("span", { class: "daychip" + (days.has(d) ? " on" : ""), onclick: () => {
+        days.has(d) ? days.delete(d) : days.add(d); r.days = DAYS.filter((x) => days.has(x)); markDirty(); drawRules(); drawGrid(); } }, d)))),
+      h("td", {}, inp(r, ["hours"], { ph: "0-23", title: "e.g. 0-4, 22-23", after: drawGrid })),
+      h("td", {}, sel(r, ["clock"], clocks.map((n) => [n, n]), { after: drawGrid })),
+      h("td", {}, h("button", { class: "icon small", disabled: i === 0, onclick: () => { [s.rules[i - 1], s.rules[i]] = [s.rules[i], s.rules[i - 1]]; markDirty(); drawRules(); drawGrid(); } }, "↑"),
+        h("button", { class: "icon small danger", onclick: () => { s.rules.splice(i, 1); markDirty(); drawRules(); drawGrid(); } }, "✕")));
+  }));
+  drawRules();
+  return h("div", {}, h("h1", {}, "Schedule"),
+    h("p", { class: "sub" }, "Which clock runs in each hour, in each market's local time. Rules are checked top to bottom; the first match wins, otherwise the default clock runs."),
+    h("div", { class: "panel" }, h("div", { class: "row" }, field("Default clock", sel(s, ["default"], [["", "— none —"], ...clocks.map((n) => [n, n])], { after: drawGrid })))),
+    h("div", { class: "panel" }, h("table", {}, h("thead", {}, h("tr", {}, ["#", "Days", "Hours", "Clock", ""].map((x) => h("th", {}, x)))), tbody),
+      h("button", { class: "small", style: "margin-top:10px", onclick: () => { s.rules.push({ days: DAYS.slice(5), hours: "0-23", clock: clocks[0] }); markDirty(); drawRules(); drawGrid(); } }, "+ Add rule")),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Week at a glance"), grid,
+      h("div", { class: "legend" }, clocks.map((n) => h("span", { style: `--c:${colors[n]}` }, n)))));
+};
+
+// ---- Markets
+VIEWS.markets = () => {
+  const c = S.cfg; c.markets = c.markets || [];
+  const running = new Set(S.doc.running_markets || []);
+  const tzl = h("datalist", { id: "tzlist" }, (S.doc.timezones || []).map((z) => h("option", { value: z })));
+  const tbody = h("tbody");
+  const draw = () => tbody.replaceChildren(...c.markets.map((m, i) => ({ m, i }))
+    .filter(({ m }) => !S.marketFilter || JSON.stringify(m).toLowerCase().includes(S.marketFilter))
+    .map(({ m, i }) => {
+      const extra = Object.fromEntries(Object.entries(m).filter(([k]) => !["id", "name", "timezone"].includes(k)));
+      const own = m.categories?.legal_ids?.path;
+      const idCell = h("td", { class: "small" },
+        own ? h("span", {}, `${[].concat(own).length} picked`) : h("span", { class: "muted" }, "whole folder"), " ",
+        h("button", { class: "small", onclick: async () => { if (await pickAudio(m, "legal_ids")) draw(); } }, "Pick…"));
+      const ov = h("textarea", { rows: 4, class: "hidden", value: Object.keys(extra).length ? JSON.stringify(extra, null, 1) : "",
+        placeholder: '{"mix": {"duck_db": -9, "break_end_policy": "finish"}}',
+        oninput: (e) => { try { const o = e.target.value.trim() ? JSON.parse(e.target.value) : {}; e.target.classList.remove("bad");
+          for (const k of Object.keys(m)) if (!["id", "name", "timezone"].includes(k)) delete m[k]; Object.assign(m, o); markDirty(); } catch { e.target.classList.add("bad"); } } });
+      return h("tr", {},
+        h("td", {}, inp(m, ["id"], { cls: "num", ph: "id" })),
+        h("td", {}, inp(m, ["name"], { ph: m.id })),
+        h("td", {}, h("input", { list: "tzlist", value: m.timezone || "", placeholder: S.cfg.market_defaults?.timezone || dflt(["market_defaults", "timezone"]),
+          oninput: (e) => { setPath(m, ["timezone"], e.target.value.trim() || undefined); markDirty(); } })),
+        idCell,
+        h("td", { class: "small" }, Object.keys(extra).length ? h("span", { class: "mono" }, Object.keys(extra).join(", ")) : h("span", { class: "muted" }, "defaults"),
+          " ", h("button", { class: "small ghost", onclick: () => ov.classList.toggle("hidden") }, "edit"), ov),
+        h("td", { class: "small" }, running.has(String(m.id)) ? h("span", { class: "ok" }, "running") : h("span", { class: "warn" }, "new — restart")),
+        h("td", {}, h("button", { class: "icon small danger", onclick: async () => { if (!(await ask(`Remove market ${m.id}?`, "Its stream stops after you save and restart.", "Remove", true))) return; c.markets.splice(i, 1); markDirty(); draw(); } }, "✕")));
+    }));
+  draw();
+  const bulk = h("textarea", { rows: 5, placeholder: "kabc, KABC Los Angeles, America/Los_Angeles\nwxyz, WXYZ Detroit, America/Detroit" });
+  return h("div", {}, tzl, h("h1", {}, "Markets"),
+    h("p", { class: "sub" }, `${c.markets.length} markets. Each gets its own stream at /hls/<id>/index.m3u8. Name and time zone changes apply live; adding or removing a market needs a restart. Per-market overrides (mix, categories, clocks…) are JSON on top of the market defaults.`),
+    h("div", { class: "panel" }, h("div", { class: "row", style: "margin-bottom:8px" },
+      h("input", { placeholder: "Filter…", value: S.marketFilter, oninput: (e) => { S.marketFilter = e.target.value.toLowerCase(); draw(); } })),
+      h("table", {}, h("thead", {}, h("tr", {}, ["ID", "Name", "Time zone", "Legal IDs", "Other overrides", "", ""].map((x) => h("th", {}, x)))), tbody),
+      h("button", { class: "small", style: "margin-top:10px", onclick: () => { c.markets.push({ id: "new" + (c.markets.length + 1) }); markDirty(); draw(); } }, "+ Add market")),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Add many"), h("p", { class: "sub" }, "One market per line: id, name, time zone."), bulk,
+      h("button", { class: "small", style: "margin-top:8px", onclick: () => {
+        const have = new Set(c.markets.map((m) => String(m.id))); let n = 0, skip = 0;
+        for (const line of bulk.value.split("\n")) {
+          const [id, name, tz] = line.split(",").map((x) => x?.trim());
+          if (!id) continue; if (have.has(id)) { skip++; continue; }
+          const m = { id }; if (name) m.name = name; if (tz) m.timezone = tz; c.markets.push(m); have.add(id); n++;
+        }
+        bulk.value = ""; markDirty(); draw(); toast(`Added ${n} market(s)${skip ? `, skipped ${skip} existing` : ""}.`);
+      } }, "Add")));
+};
+
+// ---- Audio picker (browse the media root, preview, upload, pick files per market+category)
+const AUDIO_RX = /\.(wav|mp3|mp2|flac|aac|m4a|ogg|opus|aiff?)$/i;
+const player = new Audio();
+function mediaUrl(p) { return "/media/" + p.split("/").map(encodeURIComponent).join("/"); }
+function fmtSize(b) { return b > 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`; }
+function catSpec(m, cat) {          // the folder(s) a category falls back to for this market, {market} filled in
+  const p = getPath(S.cfg, ["market_defaults", "categories", cat, "path"]) ?? dflt(["market_defaults", "categories", cat, "path"]);
+  const fill = (x) => String(x).replace(/\{(\w+)\}/g, (all, k) => (k === "market" ? m.id : (typeof m[k] === "string" ? m[k] : all)));
+  return [].concat(p || []).map(fill);
+}
+async function pickAudio(m, cat) {
+  const cats = Object.keys({ ...(dflt(["market_defaults", "categories"]) || {}), ...(S.cfg.market_defaults?.categories || {}), ...(m.categories || {}) });
+  let sel = [].concat(m.categories?.[cat]?.path || []);
+  const fallback = catSpec(m, cat);
+  let cwd = fallback.find((p) => !AUDIO_RX.test(p)) || "";
+  let listing = null;
+  const head = h("div");
+  const left = h("div", { class: "pane" });
+  const right = h("div", { class: "pane" });
+  const upl = h("input", { type: "file", multiple: true, accept: "audio/*,.wav,.mp3,.flac,.m4a,.aac,.ogg", class: "hidden", onchange: () => upload(upl.files) });
+  const playBtn = (p) => h("button", { class: "icon small ghost", title: "play / stop", onclick: (e) => {
+    e.stopPropagation();
+    if (player.dataset.p === p && !player.paused) { player.pause(); return; }
+    player.src = mediaUrl(p); player.dataset.p = p; player.play().catch((err) => toast(`Cannot play: ${err.message}`));
+  } }, "▶");
+  const drawHead = () => head.replaceChildren(
+    h("div", { class: "row" },
+      field("Category", h("select", { onchange: async (e) => { await apply(); cat = e.target.value; sel = [].concat(m.categories?.[cat]?.path || []); await go(catSpec(m, cat).find((p) => !AUDIO_RX.test(p)) || ""); drawHead(); } },
+        cats.map((c) => h("option", { selected: c === cat }, c)))),
+      h("p", { class: "sub", style: "flex:1;margin:0" }, sel.length
+        ? `${m.name || m.id} plays only the ${sel.length} item(s) on the right, in ${(m.categories?.[cat]?.mode || getPath(S.cfg, ["market_defaults", "categories", cat, "mode"]) || dflt(["market_defaults", "categories", cat, "mode"]) || "sequential")} order.`
+        : `Nothing picked: ${m.name || m.id} plays every audio file in ${fallback.join(", ") || "(no folder set)"}.`)));
+  const drawRight = () => right.replaceChildren(
+    h("div", { class: "row", style: "margin-bottom:6px" }, h("strong", {}, `Picked (${sel.length})`), h("span", { class: "right" }),
+      sel.length ? h("button", { class: "small ghost", onclick: () => { sel = []; redraw(); } }, "Clear") : null),
+    ...(sel.length ? sel.map((p, i) => h("div", { class: "fi" },
+      AUDIO_RX.test(p) ? playBtn(p) : h("span", { title: "whole folder" }, "📁"),
+      h("span", { class: "n", title: p }, p),
+      h("button", { class: "icon small ghost", disabled: i === 0, title: "move up", onclick: () => { [sel[i - 1], sel[i]] = [sel[i], sel[i - 1]]; redraw(); } }, "↑"),
+      h("button", { class: "icon small ghost", title: "remove", onclick: () => { sel.splice(i, 1); redraw(); } }, "✕")))
+      : [h("p", { class: "muted small" }, "Click files on the left to add them. Pick a folder with “+ whole folder” to include everything in it.")]));
+  const drawLeft = () => {
+    const parts = cwd ? cwd.split("/") : [];
+    const crumbs = h("div", { class: "crumbs" }, h("a", { onclick: () => go("") }, "media"),
+      parts.map((p, i) => ["/", h("a", { onclick: () => go(parts.slice(0, i + 1).join("/")) }, p)]));
+    if (!listing) return left.replaceChildren(crumbs, h("p", { class: "muted" }, "Loading…"));
+    const rows = [];
+    if (cwd) rows.push(h("div", { class: "fi dir" }, h("span", {}, "↰"), h("span", { class: "n", onclick: () => go(parts.slice(0, -1).join("/")) }, "..")));
+    for (const d of listing.dirs) rows.push(h("div", { class: "fi dir" }, h("span", {}, "📁"), h("span", { class: "n", onclick: () => go(d.path) }, d.name)));
+    for (const f of listing.files) {
+      const on = sel.includes(f.path);
+      rows.push(h("div", { class: "fi" + (on ? " on" : "") }, playBtn(f.path),
+        h("label", { class: "n", style: "cursor:pointer" }, h("input", { type: "checkbox", checked: on, onchange: () => { on ? sel.splice(sel.indexOf(f.path), 1) : sel.push(f.path); redraw(); } }), " ", f.name),
+        h("span", { class: "meta" }, `${fmtSize(f.size)} · ${new Date(f.mtime * 1000).toLocaleDateString()}`)));
+    }
+    if (!listing.exists) rows.push(h("p", { class: "warn small" }, "This folder does not exist yet. Upload a file to create it."));
+    else if (!listing.dirs.length && !listing.files.length) rows.push(h("p", { class: "muted small" }, "Empty folder."));
+    left.replaceChildren(crumbs,
+      h("div", { class: "row", style: "margin-bottom:6px" },
+        h("button", { class: "small", onclick: () => upl.click() }, "Upload here…"), upl,
+        cwd && !sel.includes(cwd) ? h("button", { class: "small ghost", onclick: () => { sel.push(cwd); redraw(); } }, "+ whole folder") : null,
+        listing.files.length ? h("button", { class: "small ghost", onclick: () => { for (const f of listing.files) if (!sel.includes(f.path)) sel.push(f.path); redraw(); } }, "Select all files") : null),
+      ...rows);
+  };
+  const redraw = () => { drawHead(); drawLeft(); drawRight(); };
+  async function go(path) {
+    cwd = path; listing = null; drawLeft();
+    const r = await api(`/api/media?path=${encodeURIComponent(path)}`);
+    listing = r.data && r.data.dirs ? r.data : { exists: false, dirs: [], files: [] };
+    drawLeft();
+  }
+  async function upload(files) {
+    for (const file of files) {
+      const q = `path=${encodeURIComponent(cwd)}&name=${encodeURIComponent(file.name)}`;
+      let r = await fetch(`/api/media/upload?${q}`, { method: "POST", body: file, headers: XRW });
+      if (r.status === 409 && await ask(`Replace ${file.name}?`, "A file with that name is already in this folder.", "Replace", true))
+        r = await fetch(`/api/media/upload?${q}&overwrite=1`, { method: "POST", body: file, headers: XRW });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) { if (!sel.includes(d.path)) sel.push(d.path); toast(`Uploaded ${file.name}`); } else if (r.status !== 409) toast(`Upload failed: ${d.error || r.status}`, 6000);
+    }
+    upl.value = ""; await go(cwd); redraw();
+  }
+  async function apply() {           // write the selection for the current category into the market
+    const cur = [].concat(m.categories?.[cat]?.path || []);
+    if (JSON.stringify(cur) === JSON.stringify(sel)) return false;
+    m.categories = m.categories || {};
+    if (sel.length) m.categories[cat] = { ...(m.categories[cat] || {}), path: sel.length === 1 ? sel[0] : [...sel] };
+    else if (m.categories[cat]) { delete m.categories[cat].path; if (!Object.keys(m.categories[cat]).length) delete m.categories[cat]; }
+    if (!Object.keys(m.categories).length) delete m.categories;
+    markDirty(); return true;
+  }
+  redraw(); go(cwd);
+  const v = await modal(`Audio for ${m.name || m.id}`, h("div", {}, head, h("div", { class: "picker" }, left, right)),
+    [{ label: "Cancel", value: 0, cls: "ghost" }, { label: "Use selection", value: 1, cls: "primary" }], true);
+  player.pause();
+  if (!v) return false;
+  await apply();
+  return true;
+}
+
+// ---- Market defaults
+VIEWS.defaults = () => {
+  const c = S.cfg; c.market_defaults = c.market_defaults || {}; const md = c.market_defaults;
+  const P = (...p) => ["market_defaults", ...p];
+  const num = (path, label, help, suffix = "") => field(label, inp(md, path, { type: "number", ph: dfltPh(P(...path), suffix) }), help);
+  const cats = md.categories || clone(dflt(P("categories"))) || {};
+  const own = () => { md.categories = cats; };
+  const ctb = h("tbody");
+  const drawCats = () => ctb.replaceChildren(...Object.entries(cats).map(([name, cat]) => h("tr", {},
+    h("td", { class: "mono" }, name),
+    h("td", {}, h("input", { style: "width:100%", value: [].concat(cat.path || []).join(", "),
+      oninput: (e) => { const p = e.target.value.split(",").map((x) => x.trim()).filter(Boolean); cat.path = p.length === 1 ? p[0] : p; own(); markDirty(); } })),
+    h("td", {}, sel(cat, ["mode"], [["", "sequential"], ["shuffle", "shuffle"]], { after: () => { own(); markDirty(); } })),
+    h("td", {}, h("button", { class: "icon small danger", onclick: () => { delete cats[name]; own(); markDirty(); drawCats(); } }, "✕")))));
+  drawCats();
+  return h("div", {}, h("h1", {}, "Market defaults"),
+    h("p", { class: "sub" }, "Settings every market inherits unless it overrides them. Blank fields use the built-in default shown in grey. All of these apply live."),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Breaks"),
+      h("div", { class: "row" },
+        field("When a rejoin arrives mid-spot", sel(md, ["mix", "break_end_policy"], [["", "cut to network (default)"], ["finish", "finish the current spot"]])),
+        field("Default break length", inp(md, ["mix", "default_break_s"], { cls: "time", ph: "none", fmt: fmtLen, parse: (v) => { const t = parseLen(v); return t === null ? undefined : (isNaN(t) || t <= 0 ? NaN : t); } }), "if neither cue nor clock gives one"),
+        num(["mix", "max_break_s"], "Safety cap (s)", "break never runs longer"),
+        num(["mix", "toggle_holdoff_s"], "Toggle holdoff (s)", "break_toggle only"),
+        h("div", {}, chk(md, ["mix", "rejoin_after_spots"], "Rejoin as soon as local spots finish (no fill)")))),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Mix"),
+      h("div", { class: "row" },
+        num(["mix", "duck_db"], "Network under liners/IDs (dB)"), num(["mix", "duck_ms"], "Duck ramp (ms)"), num(["mix", "duck_lead_ms"], "Duck lead (ms)"),
+        num(["mix", "fade_ms"], "Break crossfade (ms)"), num(["mix", "liner_db"], "Liner (dB)"), num(["mix", "legal_id_db"], "Legal ID (dB)"),
+        num(["mix", "spot_db"], "Spots (dB)"), num(["mix", "fill_db"], "Fill (dB)"))),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Legal ID & failsafes"),
+      h("div", { class: "row" },
+        h("div", {}, chk(md, ["legal_id_failsafe", "enabled"], "Force a legal ID if none aired near the top of the hour", true)),
+        field("Deadline (mm:ss)", inp(md, ["legal_id_failsafe", "deadline"], { cls: "time", ph: "02:00" })),
+        field("Counts if aired after", inp(md, ["legal_id_failsafe", "window_before"], { cls: "time", ph: "05:00" }), "mm:ss before the hour"),
+        num(["fallback", "after_s"], "Fallback after network loss (s)"))),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Media & time"),
+      h("div", { class: "row" },
+        field("Default time zone", h("input", { list: "tzlist2", value: md.timezone || "", placeholder: dflt(P("timezone")), oninput: (e) => { setPath(md, ["timezone"], e.target.value.trim() || undefined); markDirty(); } })),
+        h("datalist", { id: "tzlist2" }, (S.doc.timezones || []).map((z) => h("option", { value: z }))),
+        h("label", { class: "f wide" }, "Traffic log folder", inp(md, ["traffic_dir"], { ph: dflt(P("traffic_dir")) }), h("span", { class: "help" }, "{market} = market id; daily YYYY-MM-DD.csv"))),
+      h("h2", {}, "Categories (folders under the media root)"),
+      h("table", {}, h("thead", {}, h("tr", {}, ["Name", "Folders ({market} = market id, comma-separated)", "Rotation", ""].map((x) => h("th", {}, x)))), ctb),
+      h("button", { class: "small", style: "margin-top:10px", onclick: async () => { const n = await askText("New category", "Name (e.g. promos, liners_weather)"); if (!n) return; cats[n] = { path: `{market}/${n}` }; own(); markDirty(); drawCats(); } }, "+ Add category")));
+};
+
+// ---- Input & cues
+VIEWS.inputs = () => {
+  const c = S.cfg; c.source = c.source || {}; const src = c.source;
+  const type = src.type || "icecast";
+  const lines = (path, label, help) => h("label", { class: "f wide" }, label,
+    h("textarea", { rows: 3, value: [].concat(getPath(src, path) || []).join("\n"), oninput: (e) => { const v = e.target.value.split("\n").map((x) => x.trim()).filter(Boolean); setPath(src, path, v.length ? v : undefined); markDirty(); } }),
+    help ? h("span", { class: "help" }, help) : null);
+  const typeFields = {
+    icecast: [lines(["urls"], "Stream URLs", "First is primary; the rest are backups, tried in order."),
+      h("div", {}, chk(src, ["fire_initial_cue"], "Act on a cue already in the metadata when connecting"))],
+    livewire: [field("Livewire channel", inp(src, ["channel"], { type: "number" }), lwAddr(src.channel)),
+      field("…or stream address", inp(src, ["address"], { ph: "239.192.4.210" })),
+      field("Backup channels", inp(src, ["backup_channels"], { ph: "1235, 1236", fmt: (v) => [].concat(v || []).join(", "), parse: (v) => v.split(",").map((x) => +x.trim()).filter((x) => x > 0) })),
+      field("Host NIC IP (Livewire VLAN)", inp(src, ["interface"], { ph: "10.10.1.20" })),
+      field("Encoding", sel(src, ["encoding"], [["", "L24"], ["L16", "L16"]])),
+      field("No-audio timeout (s)", inp(src, ["timeout_s"], { type: "number", ph: "3" }))],
+    ffmpeg: [lines(["urls"], "Input URLs", "Anything ffmpeg can open (HLS, SRT, RTP…). Cues come from GPIO or the API.")],
+  };
+  c.engine = c.engine || {};
+  const g = c.gpio || {};
+  const gpioOn = c.gpio != null;
+  const map = (g.map = g.map || []);
+  const mtb = h("tbody");
+  const drawMap = () => mtb.replaceChildren(...map.map((r, i) => h("tr", {},
+    h("td", {}, inp(r, ["port"], { type: "number", cls: "num" })), h("td", {}, inp(r, ["pin"], { type: "number", cls: "num" })),
+    h("td", {}, sel(r, ["when"], [["closed", "closes (pulse)"], ["open", "opens"]])),
+    h("td", {}, sel(r, ["action"], Object.entries(ACTION_LABEL), { after: () => render() })),
+    h("td", {}, ["break_start", "break_toggle"].includes(r.action) ? inp(r, ["duration"], { cls: "time", ph: "from clock", fmt: fmtLen, parse: (v) => { const t = parseLen(v); return t === null ? undefined : (isNaN(t) || t <= 0 ? NaN : t); } }) : ""),
+    h("td", {}, ["break_start", "break_toggle"].includes(r.action) ? inp(r, ["break_id"], { cls: "num", ph: "—" }) : ""),
+    h("td", {}, r.action === "liner" ? inp(r, ["category"], { cls: "num", ph: "liners" }) : ""),
+    h("td", {}, h("button", { class: "icon small danger", onclick: () => { map.splice(i, 1); markDirty(); drawMap(); } }, "✕")))));
+  drawMap();
+  const usingDefaultTriggers = !c.triggers;
+  const trig = c.triggers || clone(dflt(["triggers"])) || [];
+  const ttb = h("tbody");
+  const drawTrig = () => ttb.replaceChildren(...trig.map((r, i) => h("tr", {},
+    h("td", {}, usingDefaultTriggers && !c.triggers ? h("span", { class: "mono" }, r.match) : inp(r, ["match"], { cls: "mono" })),
+    h("td", {}, usingDefaultTriggers && !c.triggers ? ACTION_LABEL[r.action] : sel(r, ["action"], Object.entries(ACTION_LABEL))),
+    h("td", {}, c.triggers ? h("button", { class: "icon small danger", onclick: () => { trig.splice(i, 1); markDirty(); drawTrig(); } }, "✕") : ""))));
+  drawTrig();
+  const sends = rejoinGuess();
+  return h("div", {}, h("h1", {}, "Input & cues"),
+    h("p", { class: "sub" }, "Where the network audio comes from, and what tells marketcast to play breaks, liners and IDs. Changes here need an engine restart (streams drop for a few seconds)."),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Network audio"),
+      h("div", { class: "row" }, field("Source", sel(src, ["type"], [["icecast", "Icecast / Shoutcast"], ["livewire", "Livewire / AES67 (satellite receiver)"], ["ffmpeg", "Other (ffmpeg)"]], { after: render })), ...typeFields[type]),
+      h("div", { class: "row", style: "margin-top:12px" },
+        field("Jitter buffer (s)", inp(c.engine, ["prebuffer_s"], { type: "number", ph: type === "livewire" ? "0.5 recommended" : "default 2" })),
+        field("Cue offset (ms)", inp(c.engine, ["cue_offset_ms"], { type: "number", ph: "0" }), "+ later, − earlier"))),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Satellite receiver relays (GPIO)"),
+      h("div", { class: "row" },
+        h("div", {}, h("label", { class: "chk" }, h("input", { type: "checkbox", checked: gpioOn, onchange: (e) => {
+          if (e.target.checked) c.gpio = { host: "", map: map.length ? map : [{ port: 1, pin: 1, when: "closed", action: "break_start" }], ...(c.gpio || {}) };
+          else delete c.gpio;
+          markDirty(); render(); } }), "Use relay closures from an Axia GPIO node")),
+        gpioOn ? [field("GPIO node IP", inp(c.gpio, ["host"], { ph: "10.10.1.50" })), field("LWRP port", inp(c.gpio, ["port"], { type: "number", ph: "93" })),
+          field("Password", inp(c.gpio, ["password"], { type: "password", ph: "none" })), field("Debounce (ms)", inp(c.gpio, ["debounce_ms"], { type: "number", ph: "250" }))] : null),
+      gpioOn ? [h("table", { style: "margin-top:12px" }, h("thead", {}, h("tr", {}, ["Port", "Pin", "Fires when relay…", "Action", "Break length", "Break ID", "Liner category", ""].map((x) => h("th", {}, x)))), mtb),
+        h("button", { class: "small", style: "margin-top:10px", onclick: () => { map.push({ port: 1, pin: map.length + 1, when: "closed", action: "liner" }); markDirty(); drawMap(); } }, "+ Add relay")] : null),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Break end"),
+      h("div", { class: "row" }, field("Does this feed send a rejoin?", sel(c.engine, ["expect_rejoin"], [["", `auto (looks like ${sends ? "yes" : "no"})`], ["true", "yes"], ["false", "no — use break lengths"]], { after: render }))),
+      !sends ? h("div", { class: "note" }, "No rejoin: each break ends after its length — from the relay rule above, else the clock's break length (Clocks tab), else the default break length (Market defaults).") : null),
+    type === "icecast" ? h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Metadata cues (Icecast StreamTitle)"),
+      h("p", { class: "sub" }, "Regular expressions matched against the stream title; first match wins. Tokens like id=B dur=120 cat=weather are read automatically."),
+      h("table", {}, h("thead", {}, h("tr", {}, ["Pattern", "Action", ""].map((x) => h("th", {}, x)))), ttb),
+      usingDefaultTriggers ? h("button", { class: "small", style: "margin-top:10px", onclick: () => { c.triggers = trig; markDirty(); render(); } }, "Customize these")
+        : h("button", { class: "small", style: "margin-top:10px", onclick: () => { trig.push({ match: "^LINER", action: "liner" }); markDirty(); drawTrig(); } }, "+ Add pattern")) : null);
+};
+function lwAddr(ch) { ch = +ch; return ch >= 1 && ch <= 32767 ? `→ 239.192.${ch >> 8}.${ch & 255}:5004` : "1–32767"; }
+
+// ---- Output
+VIEWS.output = () => {
+  const c = S.cfg; c.hls = c.hls || {}; c.http = c.http || {}; c.cache = c.cache || {};
+  const num = (o, root, k, label, help) => field(label, inp(o, [k], { type: "number", ph: dfltPh([root, k]) }), help);
+  return h("div", {}, h("h1", {}, "Output"),
+    h("p", { class: "sub" }, "HLS for the Optimod 5950s (defaults match the Audacy S3 reference streams), the web server and the audio cache. Changes here need a restart."),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "HLS"),
+      h("div", { class: "row" },
+        field("Packaging", sel(c.hls, ["mode"], [["", "packed AAC .aac segments (default)"], ["ffmpeg", "ffmpeg HLS muxer (TS/fMP4)"]])),
+        field("Bitrate", inp(c.hls, ["bitrate"], { ph: dfltPh(["hls", "bitrate"]) })),
+        num(c.hls, "hls", "sample_rate", "Sample rate"), num(c.hls, "hls", "channels", "Channels"),
+        num(c.hls, "hls", "segment_s", "Segment (s)"), num(c.hls, "hls", "list_size", "Playlist segments"),
+        num(c.hls, "hls", "keep_extra", "Extra kept on disk"), num(c.hls, "hls", "start_offset", "EXT-X-START offset"),
+        h("div", {}, chk(c.hls, ["metadata"], "Now-playing JSON in #EXTINF", true)))),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Web server & automation"),
+      h("div", { class: "row" }, num(c.http, "http", "port", "Port"),
+        field("Automation key", inp(c.http, ["token"], { type: "password", ph: "none" }), "optional: lets scripts call the API with Authorization: Bearer <key>"),
+        field("Key acts as", sel(c.http, ["token_role"], [["", "operator (fire cues)"], ["viewer", "viewer"], ["editor", "editor"], ["admin", "admin"]])))),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Audio cache"),
+      h("div", { class: "row" }, num(c.cache, "cache", "budget_mb", "RAM budget (MB)"), num(c.cache, "cache", "workers", "Decoder threads"),
+        field("Loudness-normalize to (LUFS)", inp(c.cache, ["normalize_lufs"], { type: "number", ph: "off" })))));
+};
+
+// ---- Users (admin)
+VIEWS.users = () => {
+  const tbody = h("tbody");
+  const me = S.session.user.username.toLowerCase();
+  const act = async (body, msg) => {
+    const r = await api("/api/users", { method: "POST", body });
+    if (!r.ok) { toast(r.data?.error || `failed (${r.status})`, 5000); return false; }
+    if (msg) toast(msg); draw(r.data.users); return true;
+  };
+  const draw = (list) => tbody.replaceChildren(...list.map((u) => h("tr", {},
+    h("td", {}, h("strong", {}, u.username), u.username.toLowerCase() === me ? h("span", { class: "muted small" }, " (you)") : null),
+    h("td", {}, h("select", { onchange: (e) => act({ action: "update", username: u.username, role: e.target.value }, `${u.username} is now ${e.target.value}; they need to sign in again.`) },
+      S.session.roles.map((r) => h("option", { value: r, selected: r === u.role }, r)))),
+    h("td", { class: "small muted" }, u.last_login ? new Date(u.last_login * 1000).toLocaleString() : "never"),
+    h("td", {}, h("div", { class: "cues" },
+      h("button", { class: "small", onclick: async () => {
+        const pw = await askText(`New password for ${u.username}`, "At least 8 characters; give it to them and have them change it.");
+        if (pw) act({ action: "update", username: u.username, password: pw }, "Password set; their sessions were signed out.");
+      } }, "Set password"),
+      h("button", { class: "small", onclick: () => act({ action: "revoke", username: u.username }, `${u.username} signed out everywhere.`) }, "Sign out"),
+      u.username.toLowerCase() !== me ? h("button", { class: "small danger", onclick: async () => {
+        if (await ask(`Delete ${u.username}?`, "They can no longer sign in.", "Delete", true)) act({ action: "remove", username: u.username }, `Deleted ${u.username}.`);
+      } }, "Delete") : null)))));
+  api("/api/users").then((r) => r.ok && draw(r.data.users));
+  const nu = { username: h("input", { autocomplete: "off" }), password: h("input", { type: "password", autocomplete: "new-password" }),
+    role: h("select", {}, S.session.roles.map((r) => h("option", { value: r, selected: r === "operator" }, r))) };
+  return h("div", {}, h("h1", {}, "Users"),
+    h("p", { class: "sub" }, "Who can sign in, and what they can do. Viewer: status only. Operator: also fires manual cues. Editor: also changes settings, uploads audio and restarts the engine. Admin: also manages users."),
+    h("div", { class: "panel" }, h("table", {}, h("thead", {}, h("tr", {}, ["User", "Role", "Last sign-in", ""].map((x) => h("th", {}, x)))), tbody)),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Add a user"),
+      h("div", { class: "row" }, field("Username", nu.username), field("Password (8+)", nu.password), field("Role", nu.role),
+        h("button", { class: "primary", onclick: async () => {
+          if (await act({ action: "add", username: nu.username.value.trim(), password: nu.password.value, role: nu.role.value }, `Added ${nu.username.value.trim()}.`)) { nu.username.value = ""; nu.password.value = ""; }
+        } }, "Add"))));
+};
+
+// ---- YAML
+VIEWS.yaml = () => {
+  const ta = h("textarea", { rows: 36, value: S.doc.yaml, spellcheck: false });
+  const out = h("div", { class: "issues" });
+  return h("div", {}, h("h1", {}, "YAML"),
+    h("p", { class: "sub" }, `The config file itself (${S.doc.path}). Everything the other tabs edit lives here; comments are kept when you save from the other tabs. Backups of every save are kept in .backups/ next to it.`),
+    S.dirty ? h("div", { class: "note" }, "You have unsaved changes in the other tabs. Save or discard them before editing the YAML directly.") : null,
+    h("div", { class: "panel" }, ta,
+      h("div", { class: "row", style: "margin-top:10px" },
+        h("button", { onclick: async () => { const r = await api("/api/config/validate", { method: "POST", body: { yaml: ta.value } }); out.replaceChildren(); showIssuesInto(out, r.data); } }, "Check"),
+        h("button", { class: "primary", disabled: S.dirty, onclick: async () => { if (await save({ yaml: ta.value })) render(); } }, "Save YAML"),
+        out)));
+};
+function showIssuesInto(el, res) {
+  const items = [...(res?.errors || []).map((e) => h("li", { class: "e" }, e)), ...(res?.warnings || []).map((w) => h("li", { class: "w" }, w))];
+  if (res?.ok && res.restart_needed?.length) items.push(h("li", { class: "w" }, `Needs restart: ${res.restart_needed.join(", ")}`));
+  if (res?.ok && !items.length) items.push(h("li", {}, "Looks good."));
+  el.replaceChildren(h("ul", {}, items));
+}
+
+// ------------------------------------------------------------------ shell
+function render() {
+  const tab = (location.hash || "#status").slice(1);
+  const link = document.querySelector(`#tabs a[href="#${tab}"]`);
+  S.tab = VIEWS[tab] && link && can(link.dataset.role || "viewer") ? tab : "status";
+  for (const a of document.querySelectorAll("#tabs a")) a.classList.toggle("on", a.getAttribute("href") === "#" + S.tab);
+  if (!S.session?.user) return;
+  if (!["status", "users"].includes(S.tab) && !S.doc) {
+    $("#view").replaceChildren(h("div", { class: "panel" }, S.session?.config_editable === false
+      ? "The config file is read-only. Mount the config folder read-write to edit settings here."
+      : "Could not load the configuration."));
+    return;
+  }
+  const y = window.scrollY;
+  $("#view").replaceChildren(VIEWS[S.tab]());
+  window.scrollTo(0, y);
+}
+window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); });
+window.addEventListener("beforeunload", (e) => { if (S.dirty) { e.preventDefault(); e.returnValue = ""; } });
+$("#discard").onclick = () => { S.cfg = clone(S.doc.config); markDirty(); render(); };
+$("#validate").onclick = validate;
+$("#save").onclick = () => save();
+
+$("#me").onclick = meMenu;
+
+(async function init() {
+  try { S.session = await (await fetch("/api/session", { cache: "no-store" })).json(); } catch { S.session = {}; }
+  updateHealth();
+  if (S.session.setup_required) { await setupScreen(); await afterSignIn(); }
+  else if (!S.session.user) await signIn();        // calls afterSignIn itself
+  else await afterSignIn();
+  S.timer = setInterval(refreshStatus, 2000);
+})();

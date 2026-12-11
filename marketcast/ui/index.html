@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>marketcast</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">marketcast</div>
+  <nav id="tabs">
+    <a href="#status" data-role="viewer">Status</a>
+    <a href="#clocks" data-role="editor">Clocks</a>
+    <a href="#schedule" data-role="editor">Schedule</a>
+    <a href="#markets" data-role="editor">Markets</a>
+    <a href="#defaults" data-role="editor">Market defaults</a>
+    <a href="#inputs" data-role="editor">Input &amp; cues</a>
+    <a href="#output" data-role="editor">Output</a>
+    <a href="#yaml" data-role="editor">YAML</a>
+    <a href="#users" data-role="admin">Users</a>
+  </nav>
+  <div id="health" class="health" title="Engine health"><span class="dot"></span><span class="txt">…</span></div>
+  <button id="me" class="ghost small me hidden"></button>
+</header>
+<main id="view"></main>
+<footer id="savebar" class="savebar hidden">
+  <div class="msg"><strong>Unsaved changes</strong> <span id="changed"></span></div>
+  <div id="issues" class="issues"></div>
+  <div class="actions">
+    <button id="discard" class="ghost">Discard</button>
+    <button id="validate" class="ghost">Check</button>
+    <button id="save" class="primary">Save &amp; apply</button>
+  </div>
+</footer>
+<div id="gate" class="gate hidden"></div>
+<div id="modal" class="modal hidden"><div class="box" id="modalbox"></div></div>
+<div id="toast" class="toast hidden"></div>
+<script src="/ui/app.js"></script>
+</body>
+</html>

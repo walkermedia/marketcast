@@ -1,0 +1,396 @@
+# marketcast
+
+Splits one network feed (e.g. ChannelQ over Icecast, or Livewire straight off
+the satellite receiver) into many localized market streams. Each market gets its
+own legal IDs, liners and local commercial breaks, driven by cues in the
+stream metadata or by the satellite receiver's relay closures. Each market
+comes out as its own HLS stream for an Optimod 5950 (or any HLS consumer).
+
+```
+                       ┌──────────── one container ─────────────────────────────┐
+ ChannelQ Icecast ──►  │ ingest: HTTP + ICY metadata ─► ffmpeg decode           │
+   or Livewire RTP ──► │      or native Livewire/AES67 receiver (L24 multicast) │
+ sat. relays → GPIO ─► │ LWRP GPIO listener   │ cues (sample-stamped)  │ PCM 48k │
+                       │              ▼                        ▼                │
+                       │        jitter buffer ──► 50 ms real-time mix loop      │
+                       │                            │  │  │ ... ×45             │
+                       │      per market:  network bus (duck / mute)            │
+                       │                 + break bus (spots → fill)             │
+                       │                 + overlay bus (liners, legal IDs)      │
+                       │                            ▼  ▼  ▼                     │
+                       │             ffmpeg AAC → HLS   /hls/<market>/index.m3u8│ ──► 5950s
+                       │  HTTP :8080  status · health · cue API · HLS files     │
+                       └────────────────────────────────────────────────────────┘
+```
+
+The network audio is decoded **once** and shared by every market. Per market,
+the only costs are a few numpy operations per 50 ms block and one AAC encoder.
+Measured mix cost for 45 markets is about 1.4% of one core, so the encoders
+are nearly all of the CPU.
+
+## What it does
+
+| Network cue in metadata | Every market does |
+|---|---|
+| `LINER` (opt. `cat=weather`) | Ducks the network (‑12 dB default), plays the next liner from its rotation over it, then unducks. Ignored during a break. |
+| `LEGAL_ID` | Same as a liner, but plays the market's legal ID first in the queue. During a break it plays right after the current spot. |
+| `BREAK_START` (opt. `id=B dur=120`) | Fades and mutes the network, then plays the local break. |
+| `BREAK_END` | Rejoins the network. `cut` (default) rejoins on the cue. `finish` lets the current spot end first. |
+
+How a local break gets its content:
+
+1. It finds the **program clock slot** that the break belongs to: by `id=` if
+   the network sends one, otherwise the slot nearest in time within `window_s`.
+   Each market uses its own time zone.
+2. If a **traffic log** exists for that day/hour/slot, it plays those spots in
+   that order.
+3. If there is no log, it plays the slot's clock items from the category
+   rotations (`spots ×3, promos ×1`...).
+4. If the spots run out before the network rejoins, it plays the **fill**
+   rotation. If there is no slot or no spots, the network stays muted and fill
+   plays.
+5. The break ends on `BREAK_END`, after `dur=` seconds, or after
+   `max_break_s` (default 360 s) as a safety net.
+
+Safety nets:
+
+- **Legal ID failsafe:** if no ID aired from :55 to :02, one is forced over the
+  network at :02 and flagged `FAILSAFE` in the as‑run log.
+- **Network loss:** after 10 s of no network audio, each market plays its
+  `fallback` rotation until the feed returns. The ingest reconnects
+  automatically and rotates through the backup URLs.
+- **Encoder crash:** each encoder runs in its own thread and restarts by
+  itself. A stalled encoder drops its own audio without holding up the other
+  markets.
+- **As‑run log** per market per day, in `/data/asrun/<market>/YYYY-MM-DD.csv`,
+  for affidavits. Rotation positions persist across restarts.
+
+## Inputs
+
+| Network feed | Config | Where cues come from |
+|---|---|---|
+| Icecast / Shoutcast | `source.type: icecast`, `urls: [...]` | ICY `StreamTitle` metadata, GPIO and/or the cue API |
+| Livewire / Livewire+ / AES67 from the satellite receiver | `source.type: livewire`, `channel: 1234` (or `address:`), `interface:` | GPIO (the receiver's relays) and/or the cue API |
+| Anything else ffmpeg can open | `source.type: ffmpeg` | GPIO and/or the cue API |
+
+**Livewire.**
+- marketcast receives the multicast RTP stream itself (L24 or L16, 48 kHz),
+  with no ffmpeg in the input path. A Livewire channel number is converted to
+  its standard‑stream group `239.192.<hi>.<lo>:5004`.
+- Lost packets are replaced with silence, using the RTP timestamps, so the
+  timing never slips.
+- After `timeout_s` with no packets it rejoins the group, then tries the backup
+  channels.
+- Use a Livewire **standard stream** (5 ms packets) or an AES67 stream rather
+  than a low‑latency livestream: livestreams send 4000 packets per second for
+  no benefit here.
+- The container must be on the Livewire VLAN. Use `network_mode: host` or a
+  macvlan network, and set `interface:` to that NIC's IP.
+- Set `engine.prebuffer_s` down to about 0.5 s for LAN audio.
+
+**Clock drift.**
+- An Icecast encoder or a PTP‑locked Livewire source never runs at exactly the
+  server's clock rate.
+- The jitter buffer holds its latency on target by reading one sample more or
+  fewer per 50 ms block and resampling. That is a 0.04% speed change, which is
+  inaudible.
+- It skips ahead or re‑primes only in an emergency.
+- `/status` reports `drift_corrections` and the packet loss counts.
+
+**Satellite receiver relays (GPIO).**
+- Wire the receiver's relay outputs into an Axia GPIO node. marketcast
+  connects to the node's LWRP port (TCP 93), subscribes with `ADD GPI`, and
+  watches the `GPI <port> <pins>` state reports (`l` = closed).
+- The receiver **pulses** its relays, so each rule fires on the closure
+  (`when: closed`) and the reopening is ignored. Use the key `when:`, not
+  `on:`, because YAML reads a bare `on` as `true`.
+- Contact bounce inside `debounce_ms` (default 250 ms) counts as one pulse.
+- A pulse only marks a moment, so a break needs one of these ways to end:
+
+| Receiver's relay scheme | Mapping |
+|---|---|
+| Separate start and rejoin pulses (preferred) | `break_start` on one relay, `break_end` on another |
+| No rejoin pulse; each relay means a break of a set length | `break_start` with `duration: 60` (one relay per length) |
+| One relay pulses at both the start and the end of the break | `break_toggle`, with a `duration:` as a safety cap |
+
+- **Start pulse with no rejoin** (some syndicators): map only `break_start`.
+  The break then ends after the first length found, in this order:
+  1. a `duration:` on the relay rule (or `dur=` in the metadata);
+  2. the matched clock slot's `duration_s`;
+  3. the feed's `mix.default_break_s`.
+  
+  Set `mix.rejoin_after_spots: true` to rejoin as soon as the local spots run
+  out. With no length from any of these, the break runs to `max_break_s`.
+  marketcast warns at startup about clock breaks that have no length, and the
+  as‑run log records where each break's length came from (`length_from`).
+- **Per syndicator.** Each syndicator's feed runs as its own config and
+  container, with its own source, relay map, clocks and break lengths, so
+  different syndicators can use different relay schemes.
+- `break_toggle` has an inherent risk: one missed pulse would leave every
+  later break inverted, muting network program and airing it during the
+  breaks. To limit this, a toggle pulse that arrives within
+  `toggle_holdoff_s` (60 s) after a break already ended on its timer is
+  treated as that break's late end, not as a new break. Every break is also
+  capped by `duration` / `max_break_s`. Separate start and rejoin relays don't
+  have this problem.
+- The first report after connecting is only a baseline, so reconnecting never
+  starts a break by itself.
+- A GPIO cue is stamped onto the network audio that arrived at that same
+  instant. That is the audio the relay belongs to, so the break lines up even
+  with a jitter buffer in between.
+- `/health` reports an error if the GPIO node is disconnected.
+
+## Cue format: agree on this with the network
+
+The default rules expect the cue word at the start of the ICY `StreamTitle`,
+with optional `key=value` tokens after it in any order:
+
+```
+StreamTitle='BREAK_START id=B dur=120';
+StreamTitle='BREAK_END';
+StreamTitle='LEGAL_ID';
+StreamTitle='LINER cat=weather';      -> plays from category liners_weather if the market has it
+```
+
+- If ChannelQ already sends something different, change the regexes under
+  `triggers:` in the config. Nothing else in the code depends on the cue
+  wording.
+- A cue fires when the title **changes**. The network should go back to normal
+  song metadata between two identical cues, or add a sequence token
+  (`LINER seq=812`).
+- A cue that is already in the title when the system connects is ignored by
+  default (`fire_initial_cue: false`). This avoids starting a full local break
+  in the middle of a network break after a restart.
+- The system maps the byte position of each metadata block to the decoded
+  sample it belongs to, so cues land with the audio, not when the metadata
+  arrived. If the network's cues run early or late, adjust `cue_offset_ms`.
+
+For a source without ICY metadata (HLS, SRT, RTP…), use `source.type: ffmpeg`
+and send cues to the HTTP API instead.
+
+## Media layout
+
+```
+/media/
+  _shared/promos/  _shared/fill/  _shared/fallback/
+  kabc/
+    liners/      *.wav|mp3|flac|m4a…   (rotation, shuffle)
+    legal_ids/
+    spots/
+    traffic/2026-12-11.csv             (optional; see below)
+```
+
+Files are rescanned every 60 s, so new media can be dropped in with rsync or
+SMB without a restart. Everything is decoded ahead of time on background
+threads. Upcoming breaks are preloaded 3 minutes before their clock time.
+
+**Traffic log** (`<market>/traffic/YYYY-MM-DD.csv`), exported from your
+traffic system:
+
+```
+hour,slot,file
+14,A,spots/acme_tires_30.wav
+14,A,spots/bobs_furniture_60.mp3
+14,B,-                         # intentionally empty break (fill plays)
+```
+
+`slot` is the slot name from the program clock. File paths are relative to
+`<market>/spots`.
+
+## Config
+
+See [config/station.yaml](config/station.yaml). It is fully commented and
+covers the source, triggers, HLS, clocks, schedule, per‑market defaults and
+markets. Every value under `market_defaults` can be overridden per market. To
+manage 45 markets, either list them in short form or set `markets_dir:` and
+put one YAML file per market in that folder.
+
+## Web UI
+
+Open `http://<host>:8080/` in a browser. Tabs:
+
+| Tab | What you do there | Takes effect |
+|---|---|---|
+| Status | live view of the feed, buffer, GPIO and every market (mode, next break and its length, encoder); manual Liner / Legal ID / Break / Rejoin buttons per market or all; Restart engine | now |
+| Clocks | break positions in the hour on a timeline: time, **length** (what ends a break when the feed sends no rejoin), break ID, legal ID before/after, and the local content (category × count) | live |
+| Schedule | default clock and day/hour rules, with a week-at-a-glance grid | live |
+| Markets | add (one at a time or pasted in bulk), rename, time zone, per-market overrides, and **Legal IDs → Pick…** | names/zones/audio live; adding or removing a market needs a restart |
+| Market defaults | mix levels, break policy, default break length, legal ID failsafe, category folders | live |
+| Input & cues | Icecast / Livewire / ffmpeg source, jitter buffer, GPIO node and relay map, metadata patterns, whether the feed sends a rejoin | restart |
+| Output | HLS settings, port, automation key, audio cache | restart |
+| Users | (admins) add users, set roles and passwords, sign people out | now |
+| YAML | the config file itself | as above |
+
+Changes collect in a bar at the bottom. **Check** validates without saving
+(bad times, unknown time zones, missing categories, clock breaks with no length
+when the feed sends no rejoin, markets with no audio for a category). **Save &
+apply** writes the file, keeping its comments, with a timestamped backup in
+`config/.backups/` (the last 30 are kept), and applies it without interrupting
+the streams. If a change needs a restart, the UI asks first: all streams drop
+for a few seconds during one.
+
+**Picking legal IDs (or any audio) per market.** In Markets, click **Pick…**
+in the Legal IDs column. You can browse the media folder, play any file in
+the browser, upload files from your computer into the current folder, and tick
+the ones this market should play (order them with ↑, or add a whole folder).
+**Use selection** then **Save** applies it live. The market then plays only
+those files, in its category's rotation order. Clear the selection to go back
+to playing everything in the market's own `legal_ids` folder. The Category
+menu in the same window does the same for liners, spots, fill and the rest.
+In YAML this is just a list of paths under the media root:
+
+```yaml
+markets:
+  - id: kxyz
+    categories:
+      legal_ids: { path: [kxyz/legal_ids/KXYZ ID 1.wav, kxyz/legal_ids/KXYZ ID 2.wav] }
+```
+
+The config folder (`/config`) and media folder (`/media`) are mounted
+read-write in `docker-compose.yml` so the UI can save and upload. Add `:ro` to
+either mount to lock that down: the UI then shows the config as read-only, or
+reports that uploads aren't allowed.
+
+## Users and sign-in
+
+Everyone signs in with their own username and password. Each user has a role,
+and each role can do everything the roles above it in this table can:
+
+| Role | Can |
+|---|---|
+| viewer | see Status |
+| operator | fire manual cues (liner, legal ID, break, rejoin) |
+| editor | change every setting, pick and upload audio, restart the engine |
+| admin | add and remove users, set roles and passwords |
+
+**First run.** With no accounts yet, the server prints a one-time setup code in
+its log:
+
+```
+docker compose logs marketcast | grep "setup code"
+```
+
+Open the web UI, enter the code and create the first admin. Admins then add
+everyone else from the **Users** tab. You can also manage accounts from the
+command line (handy for recovery):
+
+```bash
+docker compose exec marketcast python -m marketcast users add alice --role editor
+docker compose exec marketcast python -m marketcast users passwd alice
+docker compose exec marketcast python -m marketcast users role alice operator
+docker compose exec marketcast python -m marketcast users list
+docker compose exec marketcast python -m marketcast users signout alice   # end their sessions
+docker compose exec marketcast python -m marketcast users remove alice
+```
+
+**How it's stored.** Accounts live in `/data/users.json`, not in the station
+config, so the config can be copied or committed without credentials.
+Passwords are hashed with scrypt. A session is a signed cookie that lasts 12
+hours and renews while the UI is open. HttpOnly and SameSite=Strict are always
+set; Secure is set when a proxy sends `X-Forwarded-Proto: https`. Sessions
+survive an engine restart. Changing someone's password or role, or "Sign out
+everywhere", ends all their sessions. After five wrong passwords, sign-in for
+that name from that address pauses for five minutes. Sign-ins, config saves,
+uploads, cues and restarts are logged with the username.
+
+**Put HTTPS in front of it** (nginx, Caddy, Traefik) if the UI is reachable
+beyond a trusted network: the built-in server speaks plain HTTP.
+
+**Automation key.** Scripts and other systems (traffic, a playout system
+firing cues) can skip sign-in: set `API_TOKEN` (or `http.token`) and send
+`Authorization: Bearer <key>`. The key acts with the role in `http.token_role`,
+`operator` by default (cues only).
+
+## Run it
+
+```bash
+docker compose up -d --build
+curl localhost:8080/status
+# point each 5950 at  http://<host>:8080/hls/<market>/index.m3u8
+```
+
+Validate the config and media before going live:
+`docker compose run --rm marketcast --check`.
+
+**Density / sharding.** One container can run all 45 markets. To spread them
+across cores or hosts, run several containers with `MARKETS=a,b,c` set to a
+different subset each. Each container pulls the network feed once. HLS
+segments go to a tmpfs. At scale, put nginx in front of `/hls` (or serve the
+`/hls` volume directly) instead of the built‑in server.
+
+## HTTP API
+
+| | |
+|---|---|
+| `GET /` | the web UI |
+| `GET /hls/<market>/index.m3u8` | the stream |
+| `GET /status` | (viewer) everything: source, buffer, cache, each market's mode / now playing / recent events / encoder |
+| `GET /health` | 200 or 503 with reasons (Docker healthcheck uses it) |
+| `POST /api/cue` | `{"action":"break_start","markets":["kabc"],"duration":60}`. Manual or external cues; `markets` omitted = all. Operator role. |
+| `GET /api/session` | who is signed in, their role, whether first-run setup is needed |
+| `POST /api/login` / `/api/logout` | `{"username","password"}` → session cookie / `{"everywhere": true}` |
+| `POST /api/setup` | `{"code","username","password"}`: first admin, only while there are no users |
+| `POST /api/password` | `{"current","new"}`: change your own password |
+| `GET` / `POST /api/users` | (admin) list; `{"action":"add|update|remove|revoke","username","role","password"}` |
+| `GET /api/config` | the config file (text and parsed), defaults, time zones |
+| `POST /api/config/validate` | `{"config":{...}}` or `{"yaml":"..."}` → errors, warnings, what needs a restart |
+| `POST /api/config` | same body, plus `"restart": true` to allow a restart. Backs up, saves, applies |
+| `POST /api/restart` | restart the engine |
+| `GET /api/media?path=kabc/legal_ids` | folders and audio files under the media root (paths can't leave it) |
+| `GET /media/<path>` | the audio file, for preview (Range supported) |
+| `POST /api/media/upload?path=<folder>&name=<file>` | raw file body. Audio types only; returns 409 if the file exists unless `&overwrite=1` |
+
+`/health` and `/hls/` are open (the 5950s and Docker need them). Everything
+else needs a signed-in user with the right role, or the automation key. Requests
+made with a session cookie must send `X-Requested-With: marketcast`, which
+blocks cross-site form posts. Config, media and restart need the editor role.
+
+## HLS output
+
+The output matches the Audacy S3 HLS streams the 5950s already take
+(reference: `wolxfm/hls/index.m3u8`):
+
+```
+#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-TARGETDURATION:6
+#EXT-X-MEDIA-SEQUENCE:299498725
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-START:TIME-OFFSET=0,PRECISE=YES
+#EXT-X-PROGRAM-DATE-TIME:2026-12-11T12:32:41.533Z
+#EXTINF:5.995,{"current":{"type":"SONG","title":"...","artist":"...",...},"upcoming":[]}
+segments/segment-299498726.aac
+```
+
+- The segments are packed ADTS AAC‑LC, 48 kHz stereo, 128k, with no ID3 tags.
+  They are about 6 s long and cut on AAC frame boundaries (5.995 or 6.016 s,
+  averaging exactly 6.000 s).
+- The playlist holds 15 segments, and 5 older segments stay on disk for slow
+  clients.
+- The playlist is served as `audio/mpegurl` and the segments as `audio/aac`.
+- ffmpeg only encodes the audio. marketcast cuts the segments and writes the
+  playlist itself, so it controls:
+  - the media sequence, which starts at epoch/6 and keeps counting across
+    encoder restarts;
+  - the `EXT-X-DISCONTINUITY` tag written after a restart;
+  - the program date‑time on every segment;
+  - the now‑playing JSON in each segment's `#EXTINF` title. On network this is
+    the network song, split on `Artist - Title`. During a local break or
+    fallback it is the market name, so commercial file names are never shown.
+- All of this is under `hls:` in the config. Set `hls.mode: ffmpeg` to use
+  ffmpeg's own HLS muxer instead (MPEG‑TS or fMP4 segments).
+
+## Testing without the network
+
+```bash
+python tools/make_test_media.py ./testmedia kabc wxyz kdal     # tone-coded media
+python tools/fake_icecast.py --file testmedia/network.mp3 --port 8000 \
+   --cues "8:LINER;16:LEGAL_ID;24:BREAK_START id=A;36:BREAK_END" --period 60
+python -m marketcast -c your-test.yaml
+python tools/analyze_hls.py http://localhost:8080/hls/kabc/index.m3u8   # timeline of what aired
+pytest tests                                                            # mixer/clock unit tests
+```
+
+Each element has its own tone: network 440 Hz, liners 900/950 Hz, ID 1500 Hz,
+spots 2000–2400 Hz, promo 2600 Hz and fill 300 Hz. This lets
+`analyze_hls.py` show exactly what aired and when.

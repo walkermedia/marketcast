@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+# runtime state: never commit accounts, backups or as-run logs
+data/
+users.json
+config/.backups/
+*.upload
+hls/

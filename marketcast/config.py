@@ -1,0 +1,145 @@
+"""Config loading: defaults <- station YAML <- market_defaults <- each market."""
+from __future__ import annotations
+
+import copy
+import glob
+import os
+
+import yaml
+
+DEFAULT_TRIGGERS = [
+    # ChannelQ-style cue strings in StreamTitle. Adjust to whatever the network actually sends.
+    # Optional key=value tokens anywhere in the text: id=<break id> dur=<seconds> cat=<liner category>
+    {"match": r"^\s*(?:BREAK_START|BREAK|SPOTBREAK)\b", "action": "break_start"},
+    {"match": r"^\s*(?:BREAK_END|ENDBREAK|REJOIN)\b", "action": "break_end"},
+    {"match": r"^\s*(?:LEGAL_ID|LEGALID|STATION_ID|TOH_ID)\b", "action": "legal_id"},
+    {"match": r"^\s*(?:LINER|IMAGING|SWEEPER)\b", "action": "liner"},
+]
+
+DEFAULTS = {
+    "media_root": "/media",
+    "data_dir": "/data",
+    "output_dir": "/hls",
+    "http": {"host": "0.0.0.0", "port": 8080, "token": None, "token_role": "operator"},
+    "engine": {"block_ms": 50, "prebuffer_s": 2.0, "max_buffer_s": 8.0, "cue_offset_ms": 0,
+               "prefetch_lookahead_s": 180},
+    "source": {"type": "icecast", "urls": [], "fire_initial_cue": False, "reconnect_s": 2, "timeout_s": 10},
+    "triggers": DEFAULT_TRIGGERS,
+    "gpio": None,
+    "cache": {"budget_mb": 1024, "workers": 2, "normalize_lufs": None},
+    "hls": {"mode": "packed_aac", "codec": "aac", "bitrate": "128k", "sample_rate": 48000, "channels": 2,
+            "segment_s": 6, "list_size": 15, "keep_extra": 5, "start_offset": 0, "metadata": True,
+            "segment_dir": "segments", "segment_prefix": "segment-", "playlist": "index.m3u8"},
+    "clocks": {},
+    "schedule": {},
+    "market_defaults": {
+        "timezone": "America/New_York",
+        "categories": {
+            "liners": {"path": "{market}/liners", "mode": "shuffle"},
+            "legal_ids": {"path": "{market}/legal_ids"},
+            "spots": {"path": "{market}/spots"},
+            "fill": {"path": "{market}/fill", "mode": "shuffle"},
+            "fallback": {"path": "{market}/fallback", "mode": "shuffle"},
+        },
+        "traffic_dir": "{market}/traffic",
+        "mix": {},
+        "legal_id_failsafe": {"enabled": True, "deadline": "02:00", "window_before": "05:00"},
+        "fallback": {"category": "fallback", "after_s": 10},
+    },
+    "markets": [],
+    "markets_dir": None,
+}
+
+
+def deep_merge(base: dict, over: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _subst(obj, mapping: dict):
+    if isinstance(obj, str):
+        for k, v in mapping.items():
+            obj = obj.replace("{" + k + "}", str(v))
+        return obj
+    if isinstance(obj, list):
+        return [_subst(x, mapping) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _subst(v, mapping) for k, v in obj.items()}
+    return obj
+
+
+def _under(root: str, p: str) -> str:
+    return p if os.path.isabs(p) else os.path.join(root, p)
+
+
+def load_config(path: str, only_markets: list[str] | None = None) -> dict:
+    with open(path, encoding="utf-8") as f:
+        user = yaml.safe_load(f) or {}
+    cfg = build_config(user, os.path.dirname(os.path.abspath(path)), only_markets)
+    cfg["_path"] = os.path.abspath(path)
+    cfg["_only"] = only_markets
+    return cfg
+
+
+def build_config(user: dict, base_dir: str, only_markets: list[str] | None = None) -> dict:
+    """Merge a user config (as parsed from YAML) over the defaults and expand every market."""
+    if not isinstance(user, dict):
+        raise ValueError("config must be a mapping at the top level")
+    cfg = deep_merge(DEFAULTS, user)
+    if "triggers" in user:
+        cfg["triggers"] = user["triggers"]
+    for key, env in (("media_root", "MEDIA_ROOT"), ("data_dir", "DATA_DIR"), ("output_dir", "HLS_DIR")):
+        if os.environ.get(env):
+            cfg[key] = os.environ[env]
+    if os.environ.get("SOURCE_URL"):
+        cfg["source"]["urls"] = [u.strip() for u in os.environ["SOURCE_URL"].split(",") if u.strip()]
+    if os.environ.get("API_TOKEN"):
+        cfg["http"]["token"] = os.environ["API_TOKEN"]
+
+    raw_markets = list(cfg.get("markets") or [])
+    if cfg.get("markets_dir"):
+        mdir = cfg["markets_dir"] if os.path.isabs(cfg["markets_dir"]) else os.path.join(base_dir, cfg["markets_dir"])
+        for fn in sorted(glob.glob(os.path.join(mdir, "*.y*ml"))):
+            with open(fn, encoding="utf-8") as f:
+                m = yaml.safe_load(f) or {}
+            m.setdefault("id", os.path.splitext(os.path.basename(fn))[0])
+            raw_markets.append(m)
+
+    env_only = os.environ.get("MARKETS")
+    only = only_markets or ([x.strip() for x in env_only.split(",") if x.strip()] if env_only else None)
+
+    markets, seen = [], set()
+    for m in raw_markets:
+        if isinstance(m, str):
+            m = {"id": m}
+        if not m.get("id"):
+            raise ValueError("every market needs an id")
+        mid = str(m["id"])
+        if mid in seen:
+            raise ValueError(f"duplicate market id {mid!r}")
+        seen.add(mid)
+        if only and mid not in only:
+            continue
+        merged = deep_merge(cfg["market_defaults"], m)
+        merged.setdefault("clocks", cfg["clocks"])
+        merged.setdefault("schedule", cfg["schedule"])
+        if m.get("clocks"):
+            merged["clocks"] = deep_merge(cfg["clocks"], m["clocks"])
+        merged = _subst(merged, {"market": mid, **{k: v for k, v in m.items() if isinstance(v, (str, int))}})
+        root = cfg["media_root"]
+        for c in merged.get("categories", {}).values():
+            paths = c["path"] if isinstance(c["path"], list) else [c["path"]]
+            c["path"] = [_under(root, p) for p in paths]
+        if merged.get("traffic_dir"):
+            merged["traffic_dir"] = _under(root, merged["traffic_dir"])
+            merged["traffic_media_dir"] = _under(root, merged.get("traffic_media_dir") or f"{mid}/spots")
+        markets.append(merged)
+    if not markets:
+        raise ValueError("no markets configured (check `markets`, `markets_dir` or MARKETS env)")
+    cfg["markets"] = markets
+    return cfg
