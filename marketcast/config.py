@@ -34,6 +34,16 @@ DEFAULTS = {
     "schedule": {},
     "market_defaults": {
         "timezone": "America/New_York",
+        # Where each market's audio goes: "hls" (served here at /hls/<market>/) and/or
+        # "icecast" (pushed to the Icecast server below). Override per market.
+        "outputs": ["hls"],
+        "icecast": {
+            "host": None, "port": 8000, "tls": False,
+            "mount": "/{market}", "user": "source", "password": None,
+            "format": "mp3", "bitrate": "128k", "sample_rate": None, "channels": 2,
+            "name": "{name}", "description": "", "genre": "", "url": "", "public": False,
+            "metadata": True, "admin_user": None, "admin_password": None, "legacy": False,
+        },
         "categories": {
             "liners": {"path": "{market}/liners", "mode": "shuffle"},
             "legal_ids": {"path": "{market}/legal_ids"},

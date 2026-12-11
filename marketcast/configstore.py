@@ -181,6 +181,7 @@ class ConfigStore:
                 errs.append(f"gpio: {e}")
         from .engine import Engine
         sends_rejoin = Engine._feed_sends_rejoin(cfg)
+        mounts: dict[tuple, str] = {}
         for m in cfg["markets"]:
             mid = m["id"]
             try:
@@ -207,12 +208,48 @@ class ConfigStore:
                         warnings.append(f"{mid}: feed sends no rejoin and these breaks have no length: "
                                         + ", ".join(missing))
                 warnings.extend(ConfigStore._empty_categories(m, clocks))
+                errs.extend(ConfigStore._check_outputs(m, mounts))
             except Exception as e:  # noqa: BLE001
                 errs.append(f"market {mid}: {e}")
         if cfg["http"].get("token_role") not in (None, "viewer", "operator", "editor", "admin"):
             errs.append("http.token_role must be viewer, operator, editor or admin")
         # Collapse identical per-market messages.
         return list(dict.fromkeys(errs))
+
+    @staticmethod
+    def _check_outputs(m: dict, mounts: dict) -> list[str]:
+        from .engine import Engine
+        from .output import IcecastOutput
+        mid = m["id"]
+        kinds = m.get("outputs") or ["hls"]
+        kinds = [kinds] if isinstance(kinds, str) else kinds
+        bad = [k for k in kinds if k not in ("hls", "icecast")]
+        if bad:
+            return [f"market {mid}: unknown output {bad[0]!r} (use hls and/or icecast)"]
+        if not kinds:
+            return [f"market {mid}: has no outputs (choose hls and/or icecast)"]
+        ice = Engine.output_spec(m)["icecast"]
+        if not ice:
+            return []
+        errs = []
+        if not ice.get("host"):
+            errs.append(f"market {mid}: Icecast output needs a server host")
+        if not ice.get("password"):
+            errs.append(f"market {mid}: Icecast output needs the source password")
+        fmt = str(ice.get("format") or "mp3").lower()
+        if fmt not in IcecastOutput.FORMATS:
+            errs.append(f"market {mid}: Icecast format must be one of {', '.join(IcecastOutput.FORMATS)}")
+        if not re.fullmatch(r"\d+(\.\d+)?k?", str(ice.get("bitrate") or "128k")):
+            errs.append(f"market {mid}: Icecast bitrate like 128k")
+        mount = str(ice.get("mount") or f"/{mid}")
+        mount = mount if mount.startswith("/") else "/" + mount
+        if not re.fullmatch(r"/[A-Za-z0-9._~/-]+", mount):
+            errs.append(f"market {mid}: Icecast mount {mount!r}: letters, digits and . _ ~ / - only")
+        key = (str(ice.get("host") or "").lower(), int(ice.get("port") or 8000), mount)
+        if key in mounts:
+            errs.append(f"markets {mounts[key]} and {mid} both push to {key[0]}:{key[1]}{mount}")
+        mounts[key] = mid
+        return errs
 
     @staticmethod
     def _empty_categories(m: dict, clocks: dict) -> list[str]:

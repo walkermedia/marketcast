@@ -4,7 +4,8 @@ Splits one network feed (e.g. ChannelQ over Icecast, or Livewire straight off
 the satellite receiver) into many localized market streams. Each market gets its
 own legal IDs, liners and local commercial breaks, driven by cues in the
 stream metadata or by the satellite receiver's relay closures. Each market
-comes out as its own HLS stream for an Optimod 5950 (or any HLS consumer).
+comes out as its own HLS stream for an Optimod 5950 (or any HLS consumer),
+and/or is pushed to a mount on an Icecast server.
 
 ```
                        ┌──────────── one container ─────────────────────────────┐
@@ -344,6 +345,48 @@ segments go to a tmpfs. At scale, put nginx in front of `/hls` (or serve the
 else needs a signed-in user with the right role, or the automation key. Requests
 made with a session cookie must send `X-Requested-With: marketcast`, which
 blocks cross-site form posts. Config, media and restart need the editor role.
+
+## Icecast output
+
+Each market can also be pushed to an Icecast server, or sent only there. marketcast
+connects as the source for one mount per market, like a hardware encoder would.
+
+```yaml
+market_defaults:
+  outputs: [hls, icecast]          # every market: both. Default is [hls]
+  icecast:
+    host: icecast.example.com
+    port: 8000
+    password: change-me            # the source password (or set it in the Output tab)
+    mount: "/{market}"             # -> /kabc, /wxyz, ...
+    format: mp3                    # mp3 | aac | opus | ogg
+    bitrate: 128k
+    name: "{name}"                 # Ice-Name; also description, genre, url, public
+markets:
+  - { id: kabc, name: KABC Los Angeles }
+  - { id: wxyz, outputs: [icecast], icecast: { mount: /wxyz-hd, format: aac, bitrate: 96k } }
+```
+
+In the web UI, the **Output** tab sets the defaults (which outputs, plus the
+server, password, mount pattern, format and stream name). On **Markets**,
+each market has HLS / Icecast checkboxes and a ⚙ button for its own mount or
+format. Changes apply live: adding Icecast to a market, or changing its mount,
+leaves its HLS stream and every other market running.
+
+- **Server versions:** Icecast 2.4 and newer use HTTP PUT. For 2.3, tick
+  "Older server" (`legacy: true`), which uses the SOURCE method. TLS:
+  `tls: true`. Shoutcast servers aren't supported.
+- **Reconnecting:** if the server is unreachable or drops the connection,
+  marketcast keeps the encoder running and reconnects after 2, 4, 8, 16, then
+  every 30 seconds. Audio from the gap is skipped rather than sent late.
+- **Status:** each mount shows connected or not, for how long, and why not,
+  e.g. "wrong source password (401)", "mount in use (403)" or "connection
+  refused". A down mount also shows in `/health`.
+- **Now playing:** on MP3 and AAC mounts, the song title (or the market name
+  during local breaks) is sent through Icecast's `/admin/metadata`. If your
+  server only allows admins to do that, set `admin_user` / `admin_password`.
+- **Testing:** `tools/fake_icecast_ingest.py` is a stand-in server that saves
+  each mount to a file.
 
 ## HLS output
 

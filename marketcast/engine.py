@@ -14,7 +14,7 @@ from .asrun import AsRunLogger
 from .audio import CH, SR, AudioCache
 from .gpio import LwrpGpio
 from .market import Market
-from .output import make_output
+from .output import MarketOutputs
 from .source import PcmBuffer, make_source
 from .triggers import Cue, TriggerParser
 
@@ -49,7 +49,8 @@ class Engine:
                     log.warning("[%s] feed sends no rejoin, and these clock breaks have no duration_s "
                                 "(and no default_break_s): %s", m.id, ", ".join(missing))
         self.by_id = {m.id: m for m in self.markets}
-        self.outputs = {m.id: make_output(m.id, cfg["output_dir"], cfg["hls"], self.block, self._meta_for(m))
+        self.outputs = {m.id: MarketOutputs(m.id, cfg["output_dir"], cfg["hls"], self.block, self._meta_for(m),
+                                            self.output_spec(m.cfg))
                         for m in self.markets}
         self._inject: queue.Queue = queue.Queue()
         self._reconfig: queue.Queue = queue.Queue()
@@ -60,6 +61,18 @@ class Engine:
         self.blocks = 0
         self.late_blocks = 0
         self.load_avg = 0.0  # fraction of the real-time budget the mix uses
+
+    @staticmethod
+    def output_spec(mcfg: dict) -> dict:
+        """Which outputs a market feeds: {"hls": bool, "icecast": settings or None}."""
+        kinds = mcfg.get("outputs") or ["hls"]
+        kinds = [kinds] if isinstance(kinds, str) else kinds
+        ice = None
+        if "icecast" in kinds:
+            name = mcfg.get("name") or mcfg["id"]
+            ice = {k: (v.replace("{name}", name) if isinstance(v, str) else v)
+                   for k, v in (mcfg.get("icecast") or {}).items()}
+        return {"hls": "hls" in kinds, "icecast": ice}
 
     def _meta_for(self, m: Market):
         if not self.cfg["hls"].get("metadata", True):
@@ -87,6 +100,7 @@ class Engine:
                 continue
             mcfg["expect_rejoin"] = rejoin
             m.configure(mcfg)
+            self.outputs[m.id].reconfigure(self.output_spec(mcfg))
             m.rescan()
             m.prefetch(datetime.now(timezone.utc), self.lookahead)
         self.parser.rules = TriggerParser(new_cfg["triggers"]).rules  # atomic swap
@@ -259,7 +273,7 @@ class Engine:
             problems.append("network feed not playing")
         if self.gpio and not self.gpio.connected:
             problems.append("GPIO node not connected (relay cues will be missed)")
-        dead = [mid for mid, o in self.outputs.items() if not o.alive]
+        dead = [f"{mid} {kind}" for mid, o in self.outputs.items() for kind in o.down()]
         if dead:
-            problems.append(f"encoders down: {dead}")
+            problems.append(f"outputs down: {', '.join(dead)}")
         return not problems, problems

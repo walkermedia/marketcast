@@ -116,6 +116,20 @@ schedule:
 # ---------------------------------------------------------------- per-market defaults
 market_defaults:
   timezone: America/New_York
+  # Where audio goes: hls (served here) and/or icecast (pushed to the server below).
+  outputs: [hls]
+  icecast:
+    host: null                # e.g. icecast.example.com
+    port: 8000
+    password: null            # source password
+    mount: "/{market}"
+    format: mp3               # mp3 | aac | opus | ogg
+    bitrate: 128k
+    name: "{name}"
+    genre: ""
+    # tls: true               # https
+    # legacy: true            # Icecast 2.3 (SOURCE method)
+    # admin_user / admin_password: if metadata updates need admin rights
   categories:
     liners:    { path: "{market}/liners", mode: shuffle }
     legal_ids: { path: "{market}/legal_ids" }

@@ -360,13 +360,29 @@ async function refreshStatus() {
       h("td", {}, h("span", { class: `badge ${mode}` }, mode === "overlay" ? (m.overlay.includes("id") ? "ID" : "liner") : mode)),
       h("td", { class: "small" }, m.break ? `${m.break.slot || "unscheduled"} · ${fmtLen(m.break.elapsed_s)}${m.break.duration_s ? " / " + fmtLen(m.break.duration_s) : ""} · ${m.break_playing || ""}` : (m.overlay || "")),
       h("td", { class: "small" }, nb ? `${nb.at.slice(0, 5)} (in ${fmtLen(nb.in_s)}) · ${nb.slot} · ${nb.length_s ? fmtLen(nb.length_s) : h("span", { class: "warn" }, "no length")}` : h("span", { class: "muted" }, "—")),
-      h("td", { class: "small" }, enc.alive ? h("span", { class: "ok" }, "● ") : h("span", { class: "bad" }, "● down "),
-        enc.media_sequence != null ? h("span", { class: "muted" }, `seq ${enc.media_sequence}`) : ""),
-      h("td", {}, h("a", { class: "small", href: `/hls/${m.id}/index.m3u8`, target: "_blank" }, "HLS")),
+      h("td", { class: "small" }, outputCell(m.id, enc)),
       h("td", {}, can("operator") ? cueButtons(m.id) : ""));
   });
-  $("#sttable")?.replaceChildren(h("table", {}, h("thead", {}, h("tr", {}, ["Market", "Local", "Mode", "Now", "Next break", "Encoder", "Stream", "Manual cue"].map((x) => h("th", {}, x)))),
+  $("#sttable")?.replaceChildren(h("table", {}, h("thead", {}, h("tr", {}, ["Market", "Local", "Mode", "Now", "Next break", "Outputs", "Manual cue"].map((x) => h("th", {}, x)))),
     h("tbody", {}, rows)));
+}
+function outputCell(mid, enc) {
+  const lines = [];
+  if (enc.hls !== false) {
+    const up = !!enc.hls_alive;
+    lines.push(h("div", {}, h("span", { class: up ? "ok" : "bad" }, "● "),
+      h("a", { href: `/hls/${mid}/index.m3u8`, target: "_blank" }, "HLS"),
+      enc.media_sequence != null ? h("span", { class: "muted" }, ` seq ${enc.media_sequence}`) : ""));
+  }
+  const ice = enc.icecast;
+  if (ice) {
+    lines.push(h("div", { title: ice.error || ice.metadata_error || "" },
+      h("span", { class: ice.connected ? "ok" : "bad" }, "● "),
+      h("a", { href: ice.mount, target: "_blank" }, `Icecast ${new URL(ice.mount).pathname}`),
+      ice.connected ? h("span", { class: "muted" }, ` ${ice.format} ${ice.bitrate} · ${fmtUp(ice.connected_s)}`)
+        : h("span", { class: "bad" }, ` ${ice.error || "connecting…"}`)));
+  }
+  return lines.length ? lines : h("span", { class: "bad" }, "no outputs");
 }
 function fmtUp(s) { const d = Math.floor(s / 86400), hh = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60); return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : `${m}m`; }
 async function updateHealth() {
@@ -374,6 +390,7 @@ async function updateHealth() {
     const r = await fetch("/health", { cache: "no-store" }); const d = await r.json();
     $("#health .dot").className = "dot " + (d.ok ? "ok" : "bad");
     $("#health .txt").textContent = d.ok ? "On air" : d.problems.join("; ");
+    $("#health").title = d.ok ? "Engine health: all good" : d.problems.join("\n");
   } catch { $("#health .dot").className = "dot bad"; $("#health .txt").textContent = "Engine unreachable"; }
 }
 
@@ -535,7 +552,7 @@ VIEWS.markets = () => {
   const draw = () => tbody.replaceChildren(...c.markets.map((m, i) => ({ m, i }))
     .filter(({ m }) => !S.marketFilter || JSON.stringify(m).toLowerCase().includes(S.marketFilter))
     .map(({ m, i }) => {
-      const extra = Object.fromEntries(Object.entries(m).filter(([k]) => !["id", "name", "timezone"].includes(k)));
+      const extra = Object.fromEntries(Object.entries(m).filter(([k]) => !["id", "name", "timezone", "outputs", "icecast"].includes(k)));
       const own = m.categories?.legal_ids?.path;
       const idCell = h("td", { class: "small" },
         own ? h("span", {}, `${[].concat(own).length} picked`) : h("span", { class: "muted" }, "whole folder"), " ",
@@ -543,12 +560,13 @@ VIEWS.markets = () => {
       const ov = h("textarea", { rows: 4, class: "hidden", value: Object.keys(extra).length ? JSON.stringify(extra, null, 1) : "",
         placeholder: '{"mix": {"duck_db": -9, "break_end_policy": "finish"}}',
         oninput: (e) => { try { const o = e.target.value.trim() ? JSON.parse(e.target.value) : {}; e.target.classList.remove("bad");
-          for (const k of Object.keys(m)) if (!["id", "name", "timezone"].includes(k)) delete m[k]; Object.assign(m, o); markDirty(); } catch { e.target.classList.add("bad"); } } });
+          for (const k of Object.keys(m)) if (!["id", "name", "timezone", "outputs", "icecast"].includes(k)) delete m[k]; Object.assign(m, o); markDirty(); } catch { e.target.classList.add("bad"); } } });
       return h("tr", {},
         h("td", {}, inp(m, ["id"], { cls: "num", ph: "id" })),
         h("td", {}, inp(m, ["name"], { ph: m.id })),
         h("td", {}, h("input", { list: "tzlist", value: m.timezone || "", placeholder: S.cfg.market_defaults?.timezone || dflt(["market_defaults", "timezone"]),
           oninput: (e) => { setPath(m, ["timezone"], e.target.value.trim() || undefined); markDirty(); } })),
+        h("td", { class: "small" }, outputsPicker(m, draw)),
         idCell,
         h("td", { class: "small" }, Object.keys(extra).length ? h("span", { class: "mono" }, Object.keys(extra).join(", ")) : h("span", { class: "muted" }, "defaults"),
           " ", h("button", { class: "small ghost", onclick: () => ov.classList.toggle("hidden") }, "edit"), ov),
@@ -561,7 +579,7 @@ VIEWS.markets = () => {
     h("p", { class: "sub" }, `${c.markets.length} markets. Each gets its own stream at /hls/<id>/index.m3u8. Name and time zone changes apply live; adding or removing a market needs a restart. Per-market overrides (mix, categories, clocks…) are JSON on top of the market defaults.`),
     h("div", { class: "panel" }, h("div", { class: "row", style: "margin-bottom:8px" },
       h("input", { placeholder: "Filter…", value: S.marketFilter, oninput: (e) => { S.marketFilter = e.target.value.toLowerCase(); draw(); } })),
-      h("table", {}, h("thead", {}, h("tr", {}, ["ID", "Name", "Time zone", "Legal IDs", "Other overrides", "", ""].map((x) => h("th", {}, x)))), tbody),
+      h("table", {}, h("thead", {}, h("tr", {}, ["ID", "Name", "Time zone", "Outputs", "Legal IDs", "Other overrides", "", ""].map((x) => h("th", {}, x)))), tbody),
       h("button", { class: "small", style: "margin-top:10px", onclick: () => { c.markets.push({ id: "new" + (c.markets.length + 1) }); markDirty(); draw(); } }, "+ Add market")),
     h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Add many"), h("p", { class: "sub" }, "One market per line: id, name, time zone."), bulk,
       h("button", { class: "small", style: "margin-top:8px", onclick: () => {
@@ -574,6 +592,37 @@ VIEWS.markets = () => {
         bulk.value = ""; markDirty(); draw(); toast(`Added ${n} market(s)${skip ? `, skipped ${skip} existing` : ""}.`);
       } }, "Add")));
 };
+
+function defaultOutputs() {
+  return [].concat(S.cfg.market_defaults?.outputs ?? dflt(["market_defaults", "outputs"]) ?? ["hls"]);
+}
+function outputsPicker(m, redraw) {
+  const cur = [].concat(m.outputs ?? defaultOutputs());
+  const toggle = (k, on) => {
+    let next = ["hls", "icecast"].filter((x) => (x === k ? on : cur.includes(x)));
+    if (!next.length) { toast("A market needs at least one output."); redraw(); return; }
+    if (JSON.stringify(next) === JSON.stringify(defaultOutputs())) delete m.outputs; else m.outputs = next;
+    markDirty(); redraw();
+  };
+  return h("span", { class: "chips", title: m.outputs ? "set for this market" : "from Market defaults / Output tab" },
+    ["hls", "icecast"].map((k) => h("label", { class: "chk" }, h("input", { type: "checkbox", checked: cur.includes(k), onchange: (e) => toggle(k, e.target.checked) }),
+      k === "hls" ? "HLS" : "Icecast")),
+    cur.includes("icecast") ? h("button", { class: "small ghost", title: "Icecast settings for this market", onclick: () => icecastForMarket(m, redraw) }, "⚙") : null);
+}
+async function icecastForMarket(m, redraw) {
+  const d = { ...(dflt(["market_defaults", "icecast"]) || {}), ...(S.cfg.market_defaults?.icecast || {}) };
+  const o = clone(m.icecast || {});
+  const f = (k, label, ph) => field(label, inp(o, [k], { ph: ph ?? (d[k] != null && d[k] !== "" ? String(d[k]).replace("{market}", m.id).replace("{name}", m.name || m.id) : "") }));
+  const ok = await modal(`Icecast for ${m.name || m.id}`, h("div", {},
+    h("p", { class: "sub" }, "Blank fields use the defaults from the Output tab (shown in grey)."),
+    h("div", { class: "row" }, f("mount", "Mount"), f("host", "Server"), f("port", "Port"), f("password", "Source password", d.password ? "(default)" : "")),
+    h("div", { class: "row" }, field("Format", sel(o, ["format"], [["", `default (${d.format || "mp3"})`], ["mp3", "MP3"], ["aac", "AAC"], ["opus", "Opus (Ogg)"], ["ogg", "Vorbis (Ogg)"]])),
+      f("bitrate", "Bitrate"), f("name", "Stream name"), f("genre", "Genre"))),
+    [{ label: "Cancel", value: 0, cls: "ghost" }, { label: "Use", value: 1, cls: "primary" }], true);
+  if (!ok) return;
+  if (Object.keys(o).length) m.icecast = o; else delete m.icecast;
+  markDirty(); redraw();
+}
 
 // ---- Audio picker (browse the media root, preview, upload, pick files per market+category)
 const AUDIO_RX = /\.(wav|mp3|mp2|flac|aac|m4a|ogg|opus|aiff?)$/i;
@@ -793,9 +842,46 @@ function lwAddr(ch) { ch = +ch; return ch >= 1 && ch <= 32767 ? `→ 239.192.${c
 VIEWS.output = () => {
   const c = S.cfg; c.hls = c.hls || {}; c.http = c.http || {}; c.cache = c.cache || {};
   const num = (o, root, k, label, help) => field(label, inp(o, [k], { type: "number", ph: dfltPh([root, k]) }), help);
+  c.market_defaults = c.market_defaults || {};
+  const md = c.market_defaults;
+  const ice = md.icecast || (md.icecast = {});
+  const iph = (k) => { const v = dflt(["market_defaults", "icecast", k]); return v == null || v === "" ? "" : `default ${v}`; };
+  const outs = defaultOutputs();
+  const setOut = (k, on) => {
+    const next = ["hls", "icecast"].filter((x) => (x === k ? on : outs.includes(x)));
+    if (!next.length) return toast("Markets need at least one output.");
+    md.outputs = next; markDirty(); render();
+  };
   return h("div", {}, h("h1", {}, "Output"),
-    h("p", { class: "sub" }, "HLS for the Optimod 5950s (defaults match the Audacy S3 reference streams), the web server and the audio cache. Changes here need a restart."),
-    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "HLS"),
+    h("p", { class: "sub" }, "Where each market's audio goes: HLS served by this box (for the Optimod 5950s) and/or pushed to an Icecast server. The choices and Icecast settings here are defaults; any market can override them on the Markets tab. Output and Icecast changes apply live; HLS, web server and cache settings need a restart."),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Outputs for every market"),
+      h("div", { class: "row" },
+        h("label", { class: "chk" }, h("input", { type: "checkbox", checked: outs.includes("hls"), onchange: (e) => setOut("hls", e.target.checked) }), "HLS (served at /hls/<market>/index.m3u8)"),
+        h("label", { class: "chk" }, h("input", { type: "checkbox", checked: outs.includes("icecast"), onchange: (e) => setOut("icecast", e.target.checked) }), "Push to Icecast"))),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Icecast server"),
+      h("p", { class: "sub" }, "marketcast connects to the server as a source (like an encoder would), one mount per market, and reconnects on its own. Icecast 2.4 or newer; tick \"older server\" for 2.3. Use {market} and {name} in the mount and stream name."),
+      h("div", { class: "row" },
+        field("Server", inp(ice, ["host"], { ph: "icecast.example.com" })),
+        field("Port", inp(ice, ["port"], { type: "number", ph: iph("port") })),
+        field("Source user", inp(ice, ["user"], { ph: iph("user") })),
+        field("Source password", inp(ice, ["password"], { type: "password", ph: "required" })),
+        field("Mount", inp(ice, ["mount"], { ph: iph("mount") })),
+        h("div", {}, chk(ice, ["tls"], "TLS (https)"), chk(ice, ["legacy"], "Older server (SOURCE)"))),
+      h("div", { class: "row", style: "margin-top:10px" },
+        field("Format", sel(ice, ["format"], [["", "MP3 (default)"], ["aac", "AAC"], ["opus", "Opus (Ogg)"], ["ogg", "Vorbis (Ogg)"]])),
+        field("Bitrate", inp(ice, ["bitrate"], { ph: iph("bitrate") })),
+        field("Sample rate", inp(ice, ["sample_rate"], { type: "number", ph: "44100 (Opus 48000)" })),
+        field("Channels", inp(ice, ["channels"], { type: "number", ph: iph("channels") }))),
+      h("div", { class: "row", style: "margin-top:10px" },
+        field("Stream name", inp(ice, ["name"], { ph: iph("name") })),
+        field("Description", inp(ice, ["description"], {})),
+        field("Genre", inp(ice, ["genre"], {})),
+        field("Website", inp(ice, ["url"], {})),
+        h("div", {}, chk(ice, ["public"], "List in directories"), chk(ice, ["metadata"], "Send now playing (MP3/AAC)", true))),
+      h("div", { class: "row", style: "margin-top:10px" },
+        field("Admin user for metadata", inp(ice, ["admin_user"], { ph: "same as source" })),
+        field("Admin password", inp(ice, ["admin_password"], { type: "password", ph: "same as source" })))),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "HLS (restart to apply)"),
       h("div", { class: "row" },
         field("Packaging", sel(c.hls, ["mode"], [["", "packed AAC .aac segments (default)"], ["ffmpeg", "ffmpeg HLS muxer (TS/fMP4)"]])),
         field("Bitrate", inp(c.hls, ["bitrate"], { ph: dfltPh(["hls", "bitrate"]) })),

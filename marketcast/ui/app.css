@@ -18,6 +18,7 @@ a { color: var(--accent); }
 nav { display: flex; gap: 2px; flex: 1; overflow-x: auto; }
 nav a { padding: 8px 12px; border-radius: 6px; color: var(--muted); text-decoration: none; white-space: nowrap; }
 nav a.on { background: var(--chip); color: var(--ink); font-weight: 600; }
+.health .txt { max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
 .health { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); white-space: nowrap; }
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
 .dot.ok { background: var(--ok); } .dot.bad { background: var(--bad); }
