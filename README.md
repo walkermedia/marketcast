@@ -98,6 +98,20 @@ Safety nets:
 | Livewire / Livewire+ / AES67 from the satellite receiver | `source.type: livewire`, `channel: 1234` (or `address:`), `interface:` | GPIO (the receiver's relays) and/or the cue API |
 | Anything else ffmpeg can open | `source.type: ffmpeg` | GPIO and/or the cue API |
 
+**Icecast streams that need a sign-in.** Set **Username** and **Password** on
+Input & cues (`source.username` / `source.password`). They're sent to every
+URL in the list, and the password may contain any characters. You can also
+put `user:password@` in a URL; that URL's own sign-in then wins, and it works
+even with `@ # / ? :` in the password, but the fields keep it out of sight.
+The password never appears in the logs, on Status or in the inspector.
+
+If the feed won't connect, Status says why in plain words:
+- the server wants a sign-in, or refused the username/password (401);
+- it refused the account or the mount is full (403);
+- there's no such mount (404; mount names are case-sensitive);
+- the server name can't be looked up, the port refused or didn't answer;
+- https failed.
+
 **Livewire.**
 - marketcast receives the multicast RTP stream itself (L24 or L16, 48 kHz),
   with no ffmpeg in the input path. A Livewire channel number is converted to

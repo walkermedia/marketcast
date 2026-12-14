@@ -978,6 +978,9 @@ VIEWS.inputs = () => {
     help ? h("span", { class: "help" }, help) : null);
   const typeFields = {
     icecast: [lines(["urls"], "Stream URLs", "First is primary; the rest are backups, tried in order."),
+      field("Username", inp(src, ["username"], { ph: "if the stream needs one" }), "Listener sign-in, sent to every URL above."),
+      field("Password", inp(src, ["password"], { type: "password", ph: src.username ? "required" : "" }), "Any characters are fine here."),
+      urlCredNote(src),
       h("div", {}, chk(src, ["fire_initial_cue"], "Act on a cue already in the metadata when connecting"))],
     livewire: [field("Livewire channel", inp(src, ["channel"], { type: "number" }), lwAddr(src.channel)),
       field("…or stream address", inp(src, ["address"], { ph: "239.192.4.210" })),
@@ -1077,6 +1080,32 @@ VIEWS.inputs = () => {
         : h("button", { class: "small", style: "margin-top:10px", onclick: () => { trig.push({ match: "^LINER", action: "liner" }); markDirty(); drawTrig(); } }, "+ Add pattern")) : null,
     type === "icecast" ? inspectorPanel() : null);
 };
+
+// A password typed into a stream URL breaks if it has @ # / ? or :, and shows in places.
+// Offer to move it into the Username / Password fields.
+// Same rule as the server: the last @ followed by a host name; userinfo with / ? # needs its colon first.
+const URL_CRED_RX = /^([a-z][a-z0-9+.-]*:\/\/)((?:[^/?#:@]*:.*|[^/?#]*))@((?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d+)?(?:[/?#][^@]*)?)$/i;
+function urlCredNote(src) {
+  const urls = [].concat(src.urls || []);
+  const withCred = urls.filter((u) => URL_CRED_RX.test(u));
+  if (!withCred.length) return null;
+  const move = () => {
+    let user = null, pw = null;
+    src.urls = urls.map((u) => {
+      const m = u.match(URL_CRED_RX);
+      if (!m) return u;
+      const i = m[2].indexOf(":");
+      const dec = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+      user = user ?? dec(i < 0 ? m[2] : m[2].slice(0, i));
+      pw = pw ?? dec(i < 0 ? "" : m[2].slice(i + 1));
+      return m[1] + m[3];
+    });
+    if (user != null) { src.username = user; src.password = pw; }
+    markDirty(); render(); toast("Moved the sign-in into Username and Password. Save to use it.");
+  };
+  return h("div", { class: "note" }, "A stream URL has a username and password in it. That works, but the password then shows in this box and in the YAML. ",
+    h("button", { class: "small", onclick: move }, "Move them to the fields"));
+}
 
 // ---- Icecast inspector: what the feed's metadata says, and what each change cued
 function draftTriggers() { const c = NC(); return c.triggers || dflt(["triggers"]) || []; }

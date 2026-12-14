@@ -10,6 +10,7 @@ cue the title reverts to --title so the next identical cue is seen as new.
 from __future__ import annotations
 
 import argparse
+import base64
 import socketserver
 import time
 
@@ -40,6 +41,8 @@ def main():
     ap.add_argument("--cues", default="")
     ap.add_argument("--period", type=float, default=0, help="repeat the cue script every N seconds (0 = once)")
     ap.add_argument("--title", default="ChannelQ - Now Playing")
+    ap.add_argument("--user", help="require listener sign-in (HTTP Basic) with this username...")
+    ap.add_argument("--password", default="", help="...and this password")
     args = ap.parse_args()
 
     with open(args.file, "rb") as f:
@@ -55,6 +58,15 @@ def main():
                 if not b:
                     return
                 req += b
+            if args.user is not None:
+                want = "Basic " + base64.b64encode(f"{args.user}:{args.password}".encode()).decode()
+                got = next((ln.split(":", 1)[1].strip() for ln in req.decode("latin-1").split("\r\n")
+                            if ln.lower().startswith("authorization:")), None)
+                if got != want:
+                    print(f"refused {self.client_address}: {'wrong' if got else 'no'} credentials", flush=True)
+                    self.wfile.write(b"HTTP/1.0 401 Authentication Required\r\n"
+                                     b"WWW-Authenticate: Basic realm=\"Icecast2 Server\"\r\n\r\n")
+                    return
             want_meta = b"icy-metadata: 1" in req.lower()
             hdr = ["HTTP/1.0 200 OK", "Content-Type: audio/mpeg", f"icy-br: {args.bitrate}",
                    "icy-name: fake ChannelQ"]

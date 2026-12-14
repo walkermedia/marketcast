@@ -18,6 +18,8 @@ source:
   type: icecast           # icecast | livewire | ffmpeg (anything ffmpeg opens; cues via GPIO/API)
   urls:                   # first is primary; the rest are tried in order on failure. env SOURCE_URL overrides
     - http://channelq-origin.example.net:8000/channelq
+  # username: listener    # if the stream needs a sign-in (sent to every URL above).
+  # password: "..."       # Any characters; quote it. Kept out of logs and the status page.
   fire_initial_cue: false # don't act on a cue that was already in StreamTitle when we connected
 
 # --- Livewire / AES67 from the satellite receiver instead of Icecast:

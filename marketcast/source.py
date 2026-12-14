@@ -12,6 +12,7 @@ import heapq
 import itertools
 import collections
 import logging
+import re
 import socket
 import sys
 import ssl
@@ -153,6 +154,44 @@ class _DecoderReader(threading.Thread):
                 self.frames += len(arr)
 
 
+_HOST_RX = re.compile(r"^[A-Za-z0-9.\-]+(:\d+)?(?=[/?#]|$)|^\[[0-9A-Fa-f:.]+\](:\d+)?(?=[/?#]|$)")
+
+
+def split_credentials(url: str) -> tuple[str, str | None, str | None]:
+    """Take user:password out of a stream URL -> (url without them, user, password).
+
+    Tolerates passwords typed without %-encoding, even ones containing @ # / ? or :,
+    by taking the userinfo up to the last @ that is followed by a plain host name.
+    A path that merely contains @ (http://host/mount@x) is left alone: userinfo
+    with a / ? or # in it must have the user:password colon before it."""
+    scheme, sep, rest = url.partition("://")
+    if not sep:
+        return url, None, None
+    at = len(rest)
+    while True:
+        at = rest.rfind("@", 0, at)
+        if at < 0:
+            return url, None, None
+        userinfo = rest[:at]
+        cut = min((userinfo.find(c) for c in "/?#" if c in userinfo), default=-1)
+        if _HOST_RX.match(rest[at + 1:]) and (cut < 0 or 0 <= userinfo.find(":") < cut):
+            break
+    host = rest[at + 1:]
+    user, _, pw = userinfo.partition(":")
+    return f"{scheme}://{host}", urllib.parse.unquote(user), urllib.parse.unquote(pw)
+
+
+def redact_url(url: str | None) -> str | None:
+    """The URL as it may be shown or logged: never with its password."""
+    if not url:
+        return url
+    clean, user, _ = split_credentials(url)
+    if user is None:
+        return url
+    scheme, _, rest = clean.partition("://")
+    return f"{scheme}://{user}:***@{rest}"
+
+
 class Source:
     def __init__(self, cfg: dict, parser: TriggerParser, buf: PcmBuffer, cue_offset_ms: float):
         self.cfg = cfg
@@ -185,14 +224,14 @@ class Source:
         backoff = float(self.cfg.get("reconnect_s", 2))
         while not self.stop.is_set():
             url = self.urls[i % len(self.urls)]
-            self.current_url = url
+            self.current_url = redact_url(url)
             try:
                 self.connects += 1
                 self._run_once(url)
                 self.last_error = "stream ended"
             except Exception as e:  # noqa: BLE001 - keep reconnecting no matter what
-                self.last_error = f"{type(e).__name__}: {e}"
-                log.warning("source %s: %s", url, self.last_error)
+                self.last_error = str(e) if isinstance(e, StreamError) else f"{type(e).__name__}: {e}"
+                log.warning("source %s: %s", self.current_url, self.last_error)
             self.connected = False
             i += 1  # rotate to backup URL (if any)
             self.stop.wait(backoff)
@@ -242,22 +281,60 @@ _CTYPE_FMT = {
 }
 
 
-class IcecastSource(Source):
-    """Icecast/Shoutcast HTTP stream with inline ICY metadata."""
+class StreamError(ConnectionError):
+    """A feed problem explained in plain words (shown on Status as is)."""
 
-    def _connect(self, url: str, redirects: int = 5):
-        u = urllib.parse.urlsplit(url)
+
+class IcecastSource(Source):
+    """Icecast/Shoutcast HTTP stream with inline ICY metadata.
+
+    Listener sign-in: source.username / source.password (sent to every URL in the
+    list), or user:password@ in a URL (that URL's own, which wins)."""
+
+    def _connect(self, url: str, redirects: int = 5, auth: tuple[str, str] | None = None):
+        clean, user, pw = split_credentials(url)
+        if user is not None:
+            auth = (user, pw or "")
+        elif auth is None and self.cfg.get("username"):
+            auth = (str(self.cfg["username"]), str(self.cfg.get("password") or ""))
+        u = urllib.parse.urlsplit(clean)
+        if u.scheme not in ("http", "https", "icy"):
+            raise StreamError(f"stream URL must start with http:// or https:// (got {redact_url(url)!r})")
+        if not u.hostname:
+            raise StreamError(f"can't find a server name in {redact_url(url)!r}")
         https = u.scheme == "https"
-        port = u.port or (443 if https else 80)
-        sock = socket.create_connection((u.hostname, port), timeout=float(self.cfg.get("timeout_s", 10)))
+        try:
+            port = u.port or (443 if https else 80)
+        except ValueError:
+            raise StreamError(f"bad port in {redact_url(url)!r}") from None
+        timeout = float(self.cfg.get("timeout_s", 10))
+        try:
+            sock = socket.create_connection((u.hostname, port), timeout=timeout)
+        except socket.gaierror:
+            raise StreamError(f"can't look up the server name {u.hostname!r} (DNS): check the URL, "
+                              "and that the container can reach the internet") from None
+        except (TimeoutError, socket.timeout):
+            raise StreamError(f"no answer from {u.hostname}:{port} within {timeout:g}s: wrong port, "
+                              "a firewall, or the server is down") from None
+        except ConnectionRefusedError:
+            raise StreamError(f"{u.hostname}:{port} refused the connection: wrong port, or the server is down") from None
         if https:
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
+            try:
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
+            except ssl.SSLError as e:
+                sock.close()
+                raise StreamError(f"secure connection (https) to {u.hostname} failed: {e.reason or e}. "
+                                  "If the server doesn't do https, use http://") from None
         path = (u.path or "/") + (f"?{u.query}" if u.query else "")
-        lines = [f"GET {path} HTTP/1.0", f"Host: {u.hostname}", "User-Agent: marketcast/1.0",
+        default_port = 443 if https else 80
+        host = u.hostname if port == default_port else f"{u.hostname}:{port}"
+        if ":" in u.hostname:
+            host = f"[{u.hostname}]" + ("" if port == default_port else f":{port}")
+        lines = [f"GET {path} HTTP/1.0", f"Host: {host}", "User-Agent: marketcast/1.0",
                  "Icy-MetaData: 1", "Accept: */*", "Connection: close"]
-        if u.username:
-            cred = f"{urllib.parse.unquote(u.username)}:{urllib.parse.unquote(u.password or '')}"
-            lines.append("Authorization: Basic " + base64.b64encode(cred.encode()).decode())
+        if auth:
+            cred = f"{auth[0]}:{auth[1]}"
+            lines.append("Authorization: Basic " + base64.b64encode(cred.encode("utf-8")).decode())
         sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
         f = sock.makefile("rb")
         status = f.readline().decode("latin-1").strip()  # "HTTP/1.0 200 OK" or "ICY 200 OK"
@@ -272,10 +349,27 @@ class IcecastSource(Source):
             headers[k.strip().lower()] = v.strip()
         if code in (301, 302, 303, 307, 308) and "location" in headers and redirects > 0:
             sock.close()
-            return self._connect(urllib.parse.urljoin(url, headers["location"]), redirects - 1)
+            nxt = urllib.parse.urljoin(clean, headers["location"])
+            same_host = urllib.parse.urlsplit(nxt).hostname == u.hostname
+            log.info("stream %s redirects to %s", redact_url(url), redact_url(nxt))
+            return self._connect(nxt, redirects - 1, auth if same_host else None)
         if code != 200:
             sock.close()
-            raise ConnectionError(f"HTTP status {status!r}")
+            where = redact_url(url)
+            if code == 401:
+                raise StreamError(
+                    f"the server wants a username and password for {where} (401): set them in Input & cues"
+                    if not auth else
+                    f"the server refused the username/password for {where} (401): check them "
+                    f"(sent user {auth[0]!r}, password of {len(auth[1])} characters)")
+            if code == 403:
+                raise StreamError(f"the server refused {where} (403 Forbidden): the account may not be allowed this "
+                                  "mount, the mount may be full (max listeners), or this server's IP is blocked")
+            if code == 404:
+                raise StreamError(f"no such stream at {where} (404): check the mount name; it is case-sensitive")
+            if not code:
+                raise StreamError(f"{where} didn't answer like an Icecast/HTTP server (first line {status[:60]!r})")
+            raise StreamError(f"{where} answered {status!r}")
         return sock, f, headers
 
     def _on_metadata(self, block: bytes, first_meta: bool) -> Cue | None:
@@ -317,10 +411,10 @@ class IcecastSource(Source):
             br = int(headers.get("icy-br", "0").split(",")[0] or 0)
         except ValueError:
             br = 0
-        log.info("connected to %s (type=%s metaint=%d br=%s)", url, ctype or "?", metaint, br or "?")
-        self.stream_info = {"url": url, "connected_at": time.time(), "content_type": ctype, "metaint": metaint,
+        log.info("connected to %s (type=%s metaint=%d br=%s)", redact_url(url), ctype or "?", metaint, br or "?")
+        self.stream_info = {"url": redact_url(url), "connected_at": time.time(), "content_type": ctype, "metaint": metaint,
                             **{k[4:]: v for k, v in headers.items() if k.startswith("icy-") and k != "icy-metaint"}}
-        self.meta_log.append({"at": time.time(), "event": "connected", "text": f"connected to {url}"})
+        self.meta_log.append({"at": time.time(), "event": "connected", "text": f"connected to {redact_url(url)}"})
         self.last_fields = {}  # so the title showing at connect is logged (it isn't fired: see first_meta)
         if not metaint:
             log.warning("server sent no icy-metaint: metadata cues will not work on this stream")

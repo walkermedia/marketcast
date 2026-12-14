@@ -10,6 +10,8 @@ source:
   type: icecast
   urls:
     - http://CHANGE-ME:8000/channelq     # 1. ChannelQ Icecast URL (a second line = backup)
+  # username: CHANGE-ME                 #    if the stream needs a sign-in
+  # password: "CHANGE-ME"               #    any characters; keep the quotes
   fire_initial_cue: false
 
 engine:
