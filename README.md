@@ -399,6 +399,35 @@ else needs a signed-in user with the right role, or the automation key. Requests
 made with a session cookie must send `X-Requested-With: marketcast`, which
 blocks cross-site form posts. Config, media and restart need the editor role.
 
+## UDP cue messages
+
+Besides metadata in the stream and Livewire GPIO relays, cues can arrive as raw UDP
+messages. Many devices can send one to an IP and port when a relay closes or an event
+fires, for example an Audiocaster. Turn it on under **Input & cues → UDP messages**, or:
+
+```yaml
+udp:
+  port: 5005
+  allow: [10.10.1.60]          # optional: only accept these senders
+  map:
+    - { match: '^BREAK',    action: break_start, duration: 120 }
+    - { match: 'LEGAL ?ID', action: legal_id }
+    - { hex: 'FF 01 02',    action: liner }     # binary payloads
+```
+
+- **Matching:** `match` is a case-insensitive regular expression tried against each
+  line of the message; first rule wins. `hex` matches raw bytes. Tokens such as
+  `id=B dur=90 cat=weather` in the message fill in the cue, as with metadata.
+- **Setting it up:** the panel lists the last 20 messages received, with what each
+  one did. Send a test from the device, then click **Make rule** next to it.
+- **What applies live:** rule changes apply immediately. Turning UDP on, or changing
+  its port, needs a restart.
+- **Docker:** the container listens on UDP 5005. `docker-compose.yml` publishes
+  it as `MARKETCAST_UDP_PORT` (default 5005), so set the device to send to the
+  host's IP on that port. Leave the port in the UI at 5005.
+- **Status:** `/health` reports a problem if the port can't be opened. The source
+  address of each message is shown, and the optional allow list filters on it.
+
 ## Icecast output
 
 Each market can also be pushed to an Icecast server, or sent only there. marketcast

@@ -26,6 +26,7 @@ DEFAULTS = {
     "source": {"type": "icecast", "urls": [], "fire_initial_cue": False, "reconnect_s": 2, "timeout_s": 10},
     "triggers": DEFAULT_TRIGGERS,
     "gpio": None,
+    "udp": None,          # raw UDP cue messages, e.g. {port: 5005, map: [...]} (see udpcues.py)
     "cache": {"budget_mb": 1024, "workers": 2, "normalize_lufs": None},
     "hls": {"mode": "packed_aac", "codec": "aac", "bitrate": "128k", "sample_rate": 48000, "channels": 2,
             "segment_s": 6, "list_size": 15, "keep_extra": 5, "start_offset": 0, "metadata": True,

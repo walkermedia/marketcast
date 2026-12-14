@@ -13,6 +13,7 @@ import numpy as np
 from .asrun import AsRunLogger
 from .audio import CH, SR, AudioCache
 from .gpio import LwrpGpio
+from .udpcues import UdpCues
 from .market import Market
 from .output import MarketOutputs
 from .source import PcmBuffer, make_source
@@ -38,6 +39,8 @@ class Engine:
         self.source = make_source(cfg["source"], self.parser, self.buffer, e.get("cue_offset_ms", 0))
         g = cfg.get("gpio") or {}
         self.gpio = LwrpGpio(g, self.source.emit_now) if g.get("host") else None
+        u = cfg.get("udp") or {}
+        self.udp = UdpCues(u, self.source.emit_now) if u.get("port") else None
         self.expect_rejoin = self._feed_sends_rejoin(cfg)
         for m in cfg["markets"]:
             m["expect_rejoin"] = self.expect_rejoin
@@ -104,6 +107,8 @@ class Engine:
             m.rescan()
             m.prefetch(datetime.now(timezone.utc), self.lookahead)
         self.parser.rules = TriggerParser(new_cfg["triggers"]).rules  # atomic swap
+        if self.udp and (new_cfg.get("udp") or {}).get("port"):
+            self.udp.set_rules(new_cfg["udp"])  # map / allow list / debounce; the port needs a restart
         keep = {k: self.cfg[k] for k in self.cfg if k.startswith("_")}
         self.cfg = {**new_cfg, **keep}
         self.expect_rejoin = rejoin
@@ -122,8 +127,11 @@ class Engine:
             return bool(cfg["engine"]["expect_rejoin"])
         ends = {"break_end", "break_toggle"}
         g = cfg.get("gpio") or {}
-        if g.get("host"):
-            return any(r.get("action") in ends for r in g.get("map", []))
+        u = cfg.get("udp") or {}
+        if g.get("host") or u.get("port"):
+            # relay-style cues: what the GPIO and/or UDP maps can do
+            return any(r.get("action") in ends
+                       for r in (g.get("map", []) if g.get("host") else []) + (u.get("map", []) if u.get("port") else []))
         if cfg["source"].get("type", "icecast") == "icecast":
             return any(r.get("action") in ends for r in cfg["triggers"])
         return False
@@ -146,6 +154,8 @@ class Engine:
         self.source.start()
         if self.gpio:
             self.gpio.start()
+        if self.udp:
+            self.udp.start()
         for o in self.outputs.values():
             o.start()
         now = datetime.now(timezone.utc)
@@ -251,6 +261,8 @@ class Engine:
         self.source.stop.set()
         if self.gpio:
             self.gpio.stop.set()
+        if self.udp:
+            self.udp.stop.set()
         self.save_state()
         for o in self.outputs.values():
             o.close()
@@ -263,6 +275,7 @@ class Engine:
             "late_resyncs": self.late_blocks,
             "source": self.source.status(),
             "gpio": self.gpio.status() if self.gpio else None,
+            "udp": self.udp.status() if self.udp else None,
             "cache": self.cache.stats(),
             "market_status": [dict(m.status(), encoder=self.outputs[m.id].status()) for m in self.markets],
         }
@@ -273,6 +286,8 @@ class Engine:
             problems.append("network feed not playing")
         if self.gpio and not self.gpio.connected:
             problems.append("GPIO node not connected (relay cues will be missed)")
+        if self.udp and not self.udp.listening:
+            problems.append(f"UDP cues not listening ({self.udp.last_error or 'starting'})")
         dead = [f"{mid} {kind}" for mid, o in self.outputs.items() for kind in o.down()]
         if dead:
             problems.append(f"outputs down: {', '.join(dead)}")

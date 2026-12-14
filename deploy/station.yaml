@@ -1,0 +1,71 @@
+# marketcast: clean starter config.
+# Inside the container this file must be /config/station.yaml
+# (on the host: /srv/marketcast/config/station.yaml).
+# Everything not listed here uses the built-in defaults. Each part can also be
+# changed later in the web UI.
+# Replace the 3 CHANGE-ME items below.
+
+# ---------------------------------------------------------------- network feed
+source:
+  type: icecast
+  urls:
+    - http://CHANGE-ME:8000/channelq     # 1. ChannelQ Icecast URL (a second line = backup)
+  fire_initial_cue: false
+
+engine:
+  expect_rejoin: false   # this syndicator fires a break start but no rejoin:
+                         # break length comes from the clock below
+
+# UDP cue messages (e.g. from an Audiocaster): uncomment, set the patterns to what the
+# device sends (Input & cues -> UDP messages shows every message received).
+# udp:
+#   port: 5005                 # keep 5005; the host port is MARKETCAST_UDP_PORT in Portainer
+#   allow: [10.10.1.60]        # optional: only this device
+#   map:
+#     - { match: '^BREAK',    action: break_start }
+#     - { match: 'LEGAL ?ID', action: legal_id }
+#     - { match: '^LINER',    action: liner }
+
+# Cue text in the stream metadata (StreamTitle) -> action. First match wins.
+triggers:
+  - { match: '^\s*(BREAK_START|SPOTBREAK)\b', action: break_start }
+  - { match: '^\s*(LEGAL_ID|STATION_ID)\b',    action: legal_id }
+  - { match: '^\s*(LINER|SWEEPER)\b',          action: liner }
+
+# ---------------------------------------------------------------- program clock
+# A break matches when break_start arrives within a few minutes of "at".
+# duration_s = how long the network break lasts (it ends the break).
+clocks:
+  standard:
+    breaks:
+      - { name: A,   at: "15:00", duration_s: 120, items: [{category: spots, count: 4}] }
+      - { name: B,   at: "30:00", duration_s: 120, items: [{category: spots, count: 4}] }
+      - { name: C,   at: "45:00", duration_s: 120, items: [{category: spots, count: 4}] }
+      - { name: TOH, at: "58:00", duration_s: 70,  legal_id: end, items: [{category: spots, count: 2}] }
+
+schedule:
+  default: standard
+
+# ---------------------------------------------------------------- every market
+market_defaults:
+  timezone: America/New_York
+  outputs: [hls]                 # add icecast here (and fill in icecast:) to push to a server
+  categories:
+    legal_ids: { path: "{market}/legal_ids" }
+    liners:    { path: "{market}/liners", mode: shuffle }
+    spots:     { path: "{market}/spots" }
+    fill:      { path: ["{market}/fill", "_shared/fill"], mode: shuffle }
+    fallback:  { path: ["{market}/fallback", "_shared/fallback"], mode: shuffle }
+  mix:
+    duck_db: -12                 # network level under liners and IDs
+    default_break_s: 120         # if a break_start doesn't match a clock slot
+  legal_id_failsafe:
+    enabled: true                # no ID between :55 and :02 -> fire one at :02
+
+# ---------------------------------------------------------------- markets
+# 2. One line per market. id = short lowercase name, used in folder names and
+#    the stream address: http://<host>:8095/hls/<id>/index.m3u8
+# 3. Audio goes in /srv/marketcast/media/<id>/legal_ids, liners, spots
+markets:
+  - { id: market1, name: "CHANGE-ME Market 1", timezone: America/New_York }
+  - { id: market2, name: "CHANGE-ME Market 2", timezone: America/Chicago }

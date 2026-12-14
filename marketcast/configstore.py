@@ -149,6 +149,13 @@ class ConfigStore:
         pu, pc = _prune(user), _prune(current or {})
         changed = sorted(k for k in set(pu) | set(pc) if pc.get(k) != pu.get(k))
         restart = [k for k in changed if k in RESTART_KEYS]
+        if "udp" in changed:
+            # The rules apply live; only switching the listener on/off or moving it needs a restart.
+            def listener(c):
+                u = (c or {}).get("udp") or {}
+                return (u.get("port") or None, u.get("bind") or "0.0.0.0") if isinstance(u, dict) else (None, None)
+            if listener(user) != listener(current or {}):
+                restart.append("udp")
         if current is not None and cfg is not None:
             old_ids = {str(m["id"] if isinstance(m, dict) else m) for m in current.get("markets") or []}
             new_ids = {str(m["id"] if isinstance(m, dict) else m) for m in user.get("markets") or []}
@@ -180,6 +187,21 @@ class ConfigStore:
                 LwrpGpio(g, lambda c: None)
             except Exception as e:  # noqa: BLE001
                 errs.append(f"gpio: {e}")
+        u = cfg.get("udp") or {}
+        if u:
+            from .udpcues import UdpCues
+            if not isinstance(u, dict):
+                errs.append("udp: must be a mapping")
+            elif not u.get("port"):
+                if u.get("map"):
+                    warnings.append("udp: rules are set but no port, so UDP cues are off")
+            else:
+                try:
+                    UdpCues(u, lambda c: None)
+                except Exception as e:  # noqa: BLE001
+                    errs.append(f"udp: {e}")
+                if not u.get("map"):
+                    warnings.append("udp: listening, but no rules yet: messages are shown on Status but do nothing")
         from .engine import Engine
         sends_rejoin = Engine._feed_sends_rejoin(cfg)
         mounts: dict[tuple, str] = {}

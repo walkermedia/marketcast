@@ -54,6 +54,20 @@ source:
 #     # C) one relay pulses at both the start and the end of the break
 #     # - { port: 1, pin: 1, when: closed, action: break_toggle, duration: 180 }   # duration = safety cap
 
+# --- Raw UDP cue messages, e.g. from an Audiocaster or any device that sends a UDP
+# message on a relay/event. Point the device at this server's IP and the port.
+# Works alongside GPIO and metadata cues. The rules apply live; the port needs a restart.
+# udp:
+#   port: 5005               # in Docker keep 5005 and publish it with MARKETCAST_UDP_PORT
+#   allow: [10.10.1.60]      # optional: only these senders (IPs or networks)
+#   debounce_ms: 250
+#   map:                     # first match wins, per line of the message
+#     - { match: '^BREAK',    action: break_start, duration: 120 }
+#     - { match: '^REJOIN',   action: break_end }
+#     - { match: 'LEGAL ?ID', action: legal_id }
+#     - { match: '^LINER',    action: liner }
+#     - { hex: 'FF 01 02',    action: liner }   # binary messages: match the bytes
+
 engine:
   # expect_rejoin: false  # does this feed end its own breaks? Guessed from the trigger/GPIO map
   #                       # (any break_end / break_toggle rule); set it to be explicit.

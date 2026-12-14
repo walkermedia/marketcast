@@ -337,6 +337,8 @@ async function refreshStatus() {
   try { const r = await api("/status"); if (!r.ok) return; st = r.data; } catch { return; }
   S.status = st;
   updateHealth();
+  const ur = $("#udprecent");
+  if (ur) ur.replaceChildren(...udpRecentRows(st.udp));
   if (S.tab !== "status") return;
   const src = st.source, buf = src.buffer;
   const card = (k, v, d, cls = "") => h("div", { class: "card" }, h("div", { class: "k" }, k), h("div", { class: "v " + cls }, v), d ? h("div", { class: "d" }, d) : null);
@@ -347,6 +349,7 @@ async function refreshStatus() {
   if (src.packets != null) cards.push(card("Livewire packets", src.packets.toLocaleString(), `lost ${src.lost_packets} · late ${src.late_packets}`));
   if (src.last_metadata?.StreamTitle) cards.push(card("Network metadata", src.last_metadata.StreamTitle));
   if (st.gpio) cards.push(card("GPIO node", st.gpio.connected ? "Connected" : "Down", `${st.gpio.host} · ${st.gpio.events} relay events`, st.gpio.connected ? "ok" : "bad"));
+  if (st.udp) cards.push(card("UDP cues", st.udp.listening ? "Listening" : "Down", st.udp.listening ? `port ${st.udp.listen.split(":").pop()} · ${st.udp.received} messages · ${st.udp.events} cues` : st.udp.error || "", st.udp.listening ? "ok" : "bad"));
   cards.push(card("Last cue", src.last_cue ? src.last_cue.action : "—", src.last_cue ? `${src.last_cue.raw} · ${new Date(src.last_cue.at * 1000).toLocaleTimeString()}` : ""));
   cards.push(card("Engine", `${st.markets} markets`, `mix load ${st.mix_load_pct}% · up ${fmtUp(st.uptime_s)}`));
   $("#stcards")?.replaceChildren(...cards);
@@ -413,7 +416,7 @@ VIEWS.clocks = () => {
 function rejoinGuess() {
   const c = S.cfg; const ends = ["break_end", "break_toggle"];
   if (c.engine?.expect_rejoin != null) return !!c.engine.expect_rejoin;
-  if (c.gpio?.host) return (c.gpio.map || []).some((r) => ends.includes(r.action));
+  if (c.gpio?.host || c.udp?.port) return [...(c.gpio?.host ? c.gpio.map || [] : []), ...(c.udp?.port ? c.udp.map || [] : [])].some((r) => ends.includes(r.action));
   if ((c.source?.type || "icecast") === "icecast") return (c.triggers || dflt(["triggers"]) || []).some((r) => ends.includes(r.action));
   return false;
 }
@@ -801,6 +804,29 @@ VIEWS.inputs = () => {
     h("td", {}, r.action === "liner" ? inp(r, ["category"], { cls: "num", ph: "liners" }) : ""),
     h("td", {}, h("button", { class: "icon small danger", onclick: () => { map.splice(i, 1); markDirty(); drawMap(); } }, "✕")))));
   drawMap();
+  const udpOn = c.udp != null;
+  const u = c.udp || {};
+  const umap = (u.map = u.map || []);
+  const utb = h("tbody");
+  const isHex = (r) => r.hex != null;
+  const lenCell = (r) => ["break_start", "break_toggle"].includes(r.action) ? inp(r, ["duration"], { cls: "time", ph: "from clock", fmt: fmtLen, parse: (v) => { const t = parseLen(v); return t === null ? undefined : (isNaN(t) || t <= 0 ? NaN : t); } }) : "";
+  const drawUdp = () => utb.replaceChildren(...umap.map((r, i) => h("tr", {},
+    h("td", {}, h("select", { onchange: (ev) => { const v = isHex(r) ? r.hex : r.match; delete r.hex; delete r.match;
+        if (ev.target.value === "hex") r.hex = v ?? ""; else r.match = v ?? ""; markDirty(); drawUdp(); } },
+      h("option", { value: "text", selected: !isHex(r) }, "Text"), h("option", { value: "hex", selected: isHex(r) }, "Hex bytes"))),
+    h("td", {}, inp(r, [isHex(r) ? "hex" : "match"], { cls: "mono", ph: isHex(r) ? "FF 01 02" : "^BREAK" })),
+    h("td", {}, sel(r, ["action"], Object.entries(ACTION_LABEL), { after: () => drawUdp() })),
+    h("td", {}, lenCell(r)),
+    h("td", {}, ["break_start", "break_toggle"].includes(r.action) ? inp(r, ["break_id"], { cls: "num", ph: "—" }) : ""),
+    h("td", {}, r.action === "liner" ? inp(r, ["category"], { cls: "num", ph: "liners" }) : ""),
+    h("td", {}, h("button", { class: "icon small danger", onclick: () => { umap.splice(i, 1); markDirty(); drawUdp(); } }, "✕")))));
+  drawUdp();
+  S.udpAddRule = udpOn ? (m) => {
+    umap.push(m.startsWith("hex ") ? { hex: m.slice(4), action: "break_start" }
+      : { match: "^" + m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", action: "break_start" });
+    markDirty(); drawUdp(); toast("Rule added: pick its action, then Save.");
+  } : null;
+  const allowStr = Array.isArray(u.allow) ? u.allow.join(", ") : (u.allow || "");
   const usingDefaultTriggers = !c.triggers;
   const trig = c.triggers || clone(dflt(["triggers"])) || [];
   const ttb = h("tbody");
@@ -811,7 +837,7 @@ VIEWS.inputs = () => {
   drawTrig();
   const sends = rejoinGuess();
   return h("div", {}, h("h1", {}, "Input & cues"),
-    h("p", { class: "sub" }, "Where the network audio comes from, and what tells marketcast to play breaks, liners and IDs. Changes here need an engine restart (streams drop for a few seconds)."),
+    h("p", { class: "sub" }, "Where the network audio comes from, and what tells marketcast to play breaks, liners and IDs. Changes here need an engine restart (streams drop for a few seconds), except metadata patterns and UDP rules, which apply live."),
     h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Network audio"),
       h("div", { class: "row" }, field("Source", sel(src, ["type"], [["icecast", "Icecast / Shoutcast"], ["livewire", "Livewire / AES67 (satellite receiver)"], ["ffmpeg", "Other (ffmpeg)"]], { after: render })), ...typeFields[type]),
       h("div", { class: "row", style: "margin-top:12px" },
@@ -827,6 +853,23 @@ VIEWS.inputs = () => {
           field("Password", inp(c.gpio, ["password"], { type: "password", ph: "none" })), field("Debounce (ms)", inp(c.gpio, ["debounce_ms"], { type: "number", ph: "250" }))] : null),
       gpioOn ? [h("table", { style: "margin-top:12px" }, h("thead", {}, h("tr", {}, ["Port", "Pin", "Fires when relay…", "Action", "Break length", "Break ID", "Liner category", ""].map((x) => h("th", {}, x)))), mtb),
         h("button", { class: "small", style: "margin-top:10px", onclick: () => { map.push({ port: 1, pin: map.length + 1, when: "closed", action: "liner" }); markDirty(); drawMap(); } }, "+ Add relay")] : null),
+    h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "UDP messages"),
+      h("p", { class: "sub" }, "For devices that send a UDP message on a relay or event, such as an Audiocaster: point the device at this server's IP and the port below. Rules apply live; turning this on or changing the port needs a restart."),
+      h("div", { class: "row" },
+        h("div", {}, h("label", { class: "chk" }, h("input", { type: "checkbox", checked: udpOn, onchange: (e) => {
+          if (e.target.checked) c.udp = { port: 5005, map: umap.length ? umap : [{ match: "^BREAK", action: "break_start" }], ...(c.udp || {}) };
+          else delete c.udp;
+          markDirty(); render(); } }), "Listen for UDP cue messages")),
+        udpOn ? [field("UDP port", inp(c.udp, ["port"], { type: "number", ph: "5005" }), "in Docker: keep 5005; publish it with MARKETCAST_UDP_PORT"),
+          field("Only accept from", h("input", { value: allowStr, placeholder: "any sender", oninput: (ev) => {
+            const v = ev.target.value.split(/[\s,]+/).filter(Boolean); if (v.length) c.udp.allow = v; else delete c.udp.allow; markDirty(); } }), "IPs or networks, comma-separated"),
+          field("Debounce (ms)", inp(c.udp, ["debounce_ms"], { type: "number", ph: "250" }))] : null),
+      udpOn ? [h("table", { style: "margin-top:12px" }, h("thead", {}, h("tr", {}, ["Match", "Pattern", "Action", "Break length", "Break ID", "Liner category", ""].map((x) => h("th", {}, x)))), utb),
+        h("button", { class: "small", style: "margin-top:10px", onclick: () => { umap.push({ match: "", action: "liner" }); markDirty(); drawUdp(); } }, "+ Add message"),
+        h("p", { class: "help", style: "margin-top:8px" }, "Text patterns are regular expressions (case-insensitive), matched against each line of the message; first match wins. Tokens like id=B dur=120 cat=weather in the message are read automatically."),
+        h("h3", {}, "Last messages received"),
+        h("table", {}, h("thead", {}, h("tr", {}, ["Time", "From", "Message", "Result", ""].map((x) => h("th", {}, x)))),
+          h("tbody", { id: "udprecent" }, ...udpRecentRows(S.status?.udp)))] : null),
     h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Break end"),
       h("div", { class: "row" }, field("Does this feed send a rejoin?", sel(c.engine, ["expect_rejoin"], [["", `auto (looks like ${sends ? "yes" : "no"})`], ["true", "yes"], ["false", "no — use break lengths"]], { after: render }))),
       !sends ? h("div", { class: "note" }, "No rejoin: each break ends after its length — from the relay rule above, else the clock's break length (Clocks tab), else the default break length (Market defaults).") : null),
@@ -836,6 +879,16 @@ VIEWS.inputs = () => {
       usingDefaultTriggers ? h("button", { class: "small", style: "margin-top:10px", onclick: () => { c.triggers = trig; markDirty(); render(); } }, "Customize these")
         : h("button", { class: "small", style: "margin-top:10px", onclick: () => { trig.push({ match: "^LINER", action: "liner" }); markDirty(); drawTrig(); } }, "+ Add pattern")) : null);
 };
+function udpRecentRows(u) {
+  if (!u) return [h("tr", {}, h("td", { colspan: 5, class: "muted" }, "Not listening yet: save and restart to start listening."))];
+  if (u.error) return [h("tr", {}, h("td", { colspan: 5, class: "bad" }, u.error))];
+  if (!u.recent?.length) return [h("tr", {}, h("td", { colspan: 5, class: "muted" }, `Listening on UDP ${u.listen}. Nothing received yet: send a test message from the device.`))];
+  return u.recent.map((m) => h("tr", {},
+    h("td", { class: "small" }, new Date(m.at * 1000).toLocaleTimeString()), h("td", { class: "mono small" }, m.from),
+    h("td", { class: "mono small" }, m.message || "(empty)"),
+    h("td", { class: "small" }, m.ignored ? h("span", { class: "muted" }, `ignored: ${m.ignored}`) : m.actions.length ? m.actions.map((a) => ACTION_LABEL[a] || a).join(", ") : h("span", { class: "muted" }, "no rule matched")),
+    h("td", {}, !m.ignored && !m.actions.length && S.udpAddRule ? h("button", { class: "small", onclick: () => S.udpAddRule(m.message) }, "Make rule") : "")));
+}
 function lwAddr(ch) { ch = +ch; return ch >= 1 && ch <= 32767 ? `→ 239.192.${ch >> 8}.${ch & 255}:5004` : "1–32767"; }
 
 // ---- Output

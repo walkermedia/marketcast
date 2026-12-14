@@ -4,6 +4,7 @@
 #   MARKETCAST_MEDIA   media folder   (default /srv/marketcast/media)
 #   MARKETCAST_DATA    data folder    (default /srv/marketcast/data)
 #   MARKETCAST_PORT    web/HLS port   (default 8080)
+#   MARKETCAST_UDP_PORT UDP cue port  (default 5005; only used if UDP cues are on in the UI)
 # Docker creates missing folders; on start the container takes ownership of them for
 # uid 10001 and then drops root. (Set `user: "10001"` to skip that and manage owners yourself.)
 #
@@ -19,7 +20,9 @@ services:
     # current code, so Portainer's "Pull and redeploy" picks up updates.
     pull_policy: build
     restart: unless-stopped
-    ports: ["${MARKETCAST_PORT:-8080}:8080"]
+    ports:
+      - "${MARKETCAST_PORT:-8080}:8080"
+      - "${MARKETCAST_UDP_PORT:-5005}:5005/udp"   # UDP cue messages (e.g. Audiocaster); keep 5005 in the UI
     # Livewire/AES67 input is multicast: the container must sit on the Livewire VLAN.
     # Easiest is host networking (then drop `ports:`), or a macvlan network on that NIC.
     # network_mode: host
