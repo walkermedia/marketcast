@@ -335,6 +335,45 @@ def redact(text: str) -> str:
     return _CRED.sub(r"\1***@", text)
 
 
+def normalize_icecast_server(ice: dict) -> dict:
+    """Accept what people paste into "server": a bare host, host:port, or a URL such as
+    https://stream.example.com:8443/kabc. Returns a copy with host, port and tls split out
+    (a port in the URL wins; https turns TLS on). A path is ignored: the mount is its own
+    setting. Raises ValueError if the host can't be made sense of."""
+    ice = dict(ice)
+    raw = str(ice.get("host") or "").strip()
+    if not raw:
+        return ice
+    if "://" in raw:
+        u = urllib.parse.urlsplit(raw)
+        if u.scheme.lower() not in ("http", "https"):
+            raise ValueError(f"server {raw!r}: use a host name or an http(s):// address")
+        if u.username or u.password:
+            raise ValueError(f"server {raw!r}: put the user and password in their own fields")
+        try:
+            port = u.port
+        except ValueError:
+            raise ValueError(f"server {raw!r}: bad port") from None
+        host = u.hostname or ""
+        if u.scheme.lower() == "https":
+            ice["tls"] = True
+            if not port and int(ice.get("port") or 8000) == 8000:
+                port = 443
+        if port:
+            ice["port"] = port
+    else:
+        host = raw.rstrip("/")
+        m = re.fullmatch(r"([^:/\s\[\]]+):(\d{1,5})", host)
+        if m:
+            host, ice["port"] = m.group(1), int(m.group(2))
+        if "/" in host:
+            raise ValueError(f"server {raw!r}: just the host name here; the path goes in Mount")
+    if not host or re.search(r"[\s/@]", host):
+        raise ValueError(f"server {raw!r} is not a host name or IP address")
+    ice["host"] = host
+    return ice
+
+
 class IcecastOutput(HlsOutput):
     """Push one market to an Icecast mount.
 

@@ -261,6 +261,11 @@ class ConfigStore:
         if not ice:
             return []
         errs = []
+        try:
+            from .output import normalize_icecast_server
+            normalize_icecast_server((m.get("icecast") or {}))
+        except ValueError as e:
+            errs.append(f"market {mid}: Icecast {e}")
         if not ice.get("host"):
             errs.append(f"market {mid}: Icecast output needs a server host")
         if not ice.get("password"):

@@ -346,7 +346,9 @@ async function refreshStatus() {
     card("Network feed", src.connected ? "Connected" : "Down", `${src.type} · ${src.url || ""}`, src.connected ? "ok" : "bad"),
     card("Buffer", buf.running ? `${buf.buffered_s.toFixed(2)} s` : "Priming", `underruns ${buf.underruns} · drift fixes ${buf.drift_corrections ?? 0}`),
   ];
-  if (src.packets != null) cards.push(card("Livewire packets", src.packets.toLocaleString(), `lost ${src.lost_packets} · late ${src.late_packets}`));
+  if (src.packets != null) cards.push(card("Livewire packets", src.packets.toLocaleString(),
+    `lost ${src.lost_packets} · late ${src.late_packets}` + (src.other_stream_packets ? ` · ${src.other_stream_packets.toLocaleString()} from another stream ignored` : "") + (src.sender ? ` · from ${src.sender.split(" ")[0]}` : ""),
+    src.other_stream_packets ? "warn" : ""));
   if (src.last_metadata?.StreamTitle) cards.push(card("Network metadata", src.last_metadata.StreamTitle));
   if (st.gpio) cards.push(card("GPIO node", st.gpio.connected ? "Connected" : "Down", `${st.gpio.host} · ${st.gpio.events} relay events`, st.gpio.connected ? "ok" : "bad"));
   if (st.udp) cards.push(card("UDP cues", st.udp.listening ? "Listening" : "Down", st.udp.listening ? `port ${st.udp.listen.split(":").pop()} · ${st.udp.received} messages · ${st.udp.events} cues` : st.udp.error || "", st.udp.listening ? "ok" : "bad"));
@@ -355,7 +357,15 @@ async function refreshStatus() {
   $("#stcards")?.replaceChildren(...cards);
   const fe = $("#feederr");
   if (fe) fe.replaceChildren(...(!src.connected && src.last_error ? [h("div", { class: "note" }, h("strong", {}, "Network feed: "), src.last_error)] : []));
-  const rows = st.market_status.map((m) => {
+  const rows = st.market_status.map((m) => { try { return statusRow(m); } catch (e) {
+    console.error("status row", m.id, e);
+    return h("tr", {}, h("td", {}, h("strong", {}, m.name || m.id)), h("td", { colspan: 6, class: "bad small" }, `Couldn't show this market's status: ${e.message}`));
+  } });
+  $("#sttable")?.replaceChildren(h("table", {}, h("thead", {}, h("tr", {}, ["Market", "Local", "Mode", "Now", "Next break", "Outputs", "Manual cue"].map((x) => h("th", {}, x)))),
+    h("tbody", {}, rows)));
+}
+function statusRow(m) {
+  {
     const mode = m.overlay ? "overlay" : m.mode;
     const nb = m.next_breaks?.[0];
     const enc = m.encoder;
@@ -367,9 +377,10 @@ async function refreshStatus() {
       h("td", { class: "small" }, nb ? `${nb.at.slice(0, 5)} (in ${fmtLen(nb.in_s)}) · ${nb.slot} · ${nb.length_s ? fmtLen(nb.length_s) : h("span", { class: "warn" }, "no length")}` : h("span", { class: "muted" }, "—")),
       h("td", { class: "small" }, outputCell(m.id, enc)),
       h("td", {}, can("operator") ? cueButtons(m.id) : ""));
-  });
-  $("#sttable")?.replaceChildren(h("table", {}, h("thead", {}, h("tr", {}, ["Market", "Local", "Mode", "Now", "Next break", "Outputs", "Manual cue"].map((x) => h("th", {}, x)))),
-    h("tbody", {}, rows)));
+  }
+}
+function mountPath(url) {
+  try { return new URL(url).pathname; } catch { return String(url || "").replace(/^[a-z]+:\/\/[^/]*/i, "") || String(url); }
 }
 function outputCell(mid, enc) {
   const lines = [];
@@ -383,7 +394,7 @@ function outputCell(mid, enc) {
   if (ice) {
     lines.push(h("div", { title: ice.error || ice.metadata_error || "" },
       h("span", { class: ice.connected ? "ok" : "bad" }, "● "),
-      h("a", { href: ice.mount, target: "_blank" }, `Icecast ${new URL(ice.mount).pathname}`),
+      h("a", { href: ice.mount, target: "_blank" }, `Icecast ${mountPath(ice.mount)}`),
       ice.connected ? h("span", { class: "muted" }, ` ${ice.format} ${ice.bitrate} · ${fmtUp(ice.connected_s)}`)
         : h("span", { class: "bad" }, ` ${ice.error || "connecting…"}`)));
   }

@@ -15,7 +15,7 @@ from .audio import CH, SR, AudioCache
 from .gpio import LwrpGpio
 from .udpcues import UdpCues
 from .market import Market
-from .output import MarketOutputs
+from .output import MarketOutputs, normalize_icecast_server
 from .source import PcmBuffer, make_source
 from .triggers import Cue, TriggerParser
 
@@ -75,6 +75,10 @@ class Engine:
             name = mcfg.get("name") or mcfg["id"]
             ice = {k: (v.replace("{name}", name) if isinstance(v, str) else v)
                    for k, v in (mcfg.get("icecast") or {}).items()}
+            try:
+                ice = normalize_icecast_server(ice)
+            except ValueError:
+                pass  # reported by config validation; connecting will show the error too
         return {"hls": "hls" in kinds, "icecast": ice}
 
     def _meta_for(self, m: Market):

@@ -173,3 +173,14 @@ def test_live_reconfigure_keeps_hls(tmp_path, ingest):
     assert mo.kinds == ["hls", "icecast"]
     mo.reconfigure({"hls": False, "icecast": None})
     assert mo.kinds == []
+
+
+def test_server_field_accepts_urls_and_host_port():
+    import pytest as _pt
+    from marketcast.output import normalize_icecast_server as n
+    assert (lambda r: (r["host"], r["port"]))(n({"host": "ice.example.com:8010", "port": 8000})) == ("ice.example.com", 8010)
+    r = n({"host": "https://ice.example.com/WSMW-HD2", "port": 8000})
+    assert (r["host"], r["port"], r["tls"]) == ("ice.example.com", 443, True)
+    assert n({"host": "http://10.1.2.3:8000/", "port": 8000})["host"] == "10.1.2.3"
+    with _pt.raises(ValueError):
+        n({"host": "bad host"})

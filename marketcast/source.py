@@ -12,6 +12,7 @@ import heapq
 import itertools
 import logging
 import socket
+import sys
 import ssl
 import subprocess
 import threading
@@ -421,9 +422,16 @@ class RtpSource(Source):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         multicast = 224 <= int(group.split(".")[0]) <= 239
         try:
-            sock.bind(("" if multicast else group, port))
+            # Binding to the group (Linux) means only that group's packets reach this socket,
+            # not every group on this port that anything on the server has joined.
+            sock.bind((group, port))
         except OSError:
-            sock.bind((iface if iface != "0.0.0.0" else "", port))  # Windows can't bind to a group
+            sock.bind(("" if multicast or iface == "0.0.0.0" else iface, port))  # Windows can't bind to a group
+        if multicast and sys.platform.startswith("linux"):
+            try:  # and don't deliver groups other sockets joined (IP_MULTICAST_ALL defaults to on)
+                sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_MULTICAST_ALL", 49), 0)
+            except OSError:
+                pass
         if multicast:
             mreq = socket.inet_aton(group) + socket.inet_aton(iface)
             try:
@@ -440,7 +448,8 @@ class RtpSource(Source):
         sock.settimeout(timeout)
         log.info("listening for %s RTP on %s:%d (interface %s)", enc, group, port, iface)
 
-        self.packets = self.lost = self.late = 0
+        self.packets = self.lost = self.late = self.other = 0
+        self.stream = None  # (sender, SSRC) we locked onto: anything else on this port is ignored
         exp_seq = exp_ts = None
         pending: list[np.ndarray] = []
         pending_frames = 0
@@ -449,7 +458,7 @@ class RtpSource(Source):
         try:
             while not self.stop.is_set():
                 try:
-                    n = sock.recv_into(buf)
+                    n, sender = sock.recvfrom_into(buf)
                 except socket.timeout:
                     if not self.packets:
                         raise TimeoutError(
@@ -461,6 +470,13 @@ class RtpSource(Source):
                     raise TimeoutError(f"Livewire audio on {group}:{port} stopped: no packets for {timeout:g} s") from None
                 if n < 12 or (buf[0] >> 6) != 2:
                     continue
+                key = (sender[0], bytes(buf[8:12]))
+                if self.stream is None:
+                    self.stream = key
+                    log.info("livewire: receiving from %s (SSRC %s)", sender[0], key[1].hex())
+                elif key != self.stream:
+                    self.other += 1  # a second stream on the same group/port (another sender, or
+                    continue         # a Livestream and a standard stream): mixing them garbles audio
                 cc = buf[0] & 0x0F
                 hdr = 12 + 4 * cc
                 if buf[0] & 0x10:  # header extension
@@ -513,7 +529,8 @@ class RtpSource(Source):
     def status(self) -> dict:
         st = super().status()
         st.update(packets=getattr(self, "packets", 0), lost_packets=getattr(self, "lost", 0),
-                  late_packets=getattr(self, "late", 0))
+                  late_packets=getattr(self, "late", 0), other_stream_packets=getattr(self, "other", 0),
+                  sender=(f"{self.stream[0]} SSRC {self.stream[1].hex()}" if getattr(self, "stream", None) else None))
         return st
 
 
