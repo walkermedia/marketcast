@@ -154,6 +154,8 @@ market_defaults:
   traffic_dir: "{market}/traffic"      # optional daily logs YYYY-MM-DD.csv override clock rotations
   mix:
     duck_db: -12          # network level under liners / IDs
+    # legal_id_mix: under # play legal IDs beneath the network at full level (default: over, network ducks)
+    # legal_id_under_db: -12
     duck_ms: 250          # duck ramp time
     duck_lead_ms: 150     # start ducking this long before the liner
     fade_ms: 60           # network <-> local break crossfade

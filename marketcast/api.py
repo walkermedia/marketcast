@@ -20,6 +20,7 @@ POST /api/restart              restart the engine (all streams drop for a few se
 GET  /api/media?path=kabc/legal_ids   list folders + audio files under the media root
 GET  /media/<path>?token=...   play an audio file (for preview in the browser)
 POST /api/media/upload?path=<folder>&name=<file>   raw file body -> saved into the media root
+POST /api/media/delete         {"path"}: move an audio file to <media root>/.trash (not deleted)
 
 Sign-in: users (see auth.py for roles) get an HttpOnly session cookie. /health and /hls are open;
 everything else needs a signed-in user, or "Authorization: Bearer <key>" with the optional automation
@@ -279,6 +280,26 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
             log.info("media upload %s/%s (%d bytes) by %s", rel, name, length, self._by())
             return self._json(201, {"path": f"{rel}/{name}" if rel else name, "size": length})
 
+        def _media_delete(self, body: dict):
+            """Move a file into <media root>/.trash/ (hidden from listings) instead of deleting it."""
+            mp = self._media_path(str(body.get("path") or ""))
+            if not mp or not mp[0] or not os.path.isfile(mp[1]):
+                return self._json(404, {"error": "no such file"})
+            rel, full = mp
+            if os.path.splitext(full)[1].lower() not in AUDIO_EXTS or rel.split("/")[0] == ".trash":
+                return self._json(400, {"error": "only audio files can be removed"})
+            trash = os.path.join(os.path.realpath(self._media_root()), ".trash")
+            dest = os.path.join(trash, time.strftime("%Y%m%d-%H%M%S-") + rel.replace("/", "__"))
+            try:
+                os.makedirs(trash, exist_ok=True)
+                os.replace(full, dest)
+            except OSError as e:
+                return self._json(403 if isinstance(e, PermissionError) else 500,
+                                  {"error": f"could not remove ({e}); is the media folder mounted read-write?"})
+            engine.cache.invalidate(full)
+            log.info("media removed %s (moved to .trash) by %s", rel, self._by())
+            return self._json(200, {"removed": rel, "trash": os.path.relpath(dest, os.path.realpath(self._media_root())).replace(os.sep, "/")})
+
         def _body(self) -> dict:
             length = int(self.headers.get("Content-Length", "0"))
             if length > 4 * 1024 * 1024:
@@ -381,6 +402,8 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
                 return self._json(400, {"error": str(e)})
             if path in ("/api/login", "/api/logout", "/api/setup", "/api/password", "/api/users"):
                 return self._account(path, body)
+            if path == "/api/media/delete":
+                return self._media_delete(body) if self._need("editor") else None
             if path == "/api/cue":
                 return self._cue(body) if self._need("operator") else None
             if path == "/api/restart":

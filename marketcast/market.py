@@ -4,7 +4,9 @@ network audio into that market's air signal.
 Buses, summed into the market output:
   network  - shared feed; ducked under overlays, muted during breaks
   break    - local spots (from traffic log or clock rotations), then fill
-  overlay  - liners and legal IDs, mixed over the (ducked) network
+  overlay  - liners and legal IDs, mixed over the (ducked) network, or for legal IDs
+             optionally under it (mix.legal_id_mix: under): network stays at full level
+             and the ID plays quietly beneath it
 """
 from __future__ import annotations
 
@@ -155,6 +157,7 @@ class Market:
         self.overlay: ClipPlayer | None = None
         self.overlay_delay = 0
         self.overlay_kill = False
+        self.overlay_under = False
         self.overlay_queue: deque = deque()
         self.down_frames = 0
         self.fallback_player: ClipPlayer | None = None
@@ -204,6 +207,10 @@ class Market:
         self.expect_rejoin = bool(cfg.get("expect_rejoin", True))  # set by the engine from the trigger map
         self.max_break = int(float(mix.get("max_break_s", 360)) * SR)
         self.overlay_queue_max = int(mix.get("overlay_queue", 2))
+        # "over" (default): duck the network and play on top. "under": leave the network
+        # at full level and play the clip beneath it at <kind>_under_db.
+        self.overlay_mix = {k: str(mix.get(f"{k}_mix") or "over").lower() for k in ("liner", "legal_id")}
+        self.under_gain = {k: db_to_gain(mix.get(f"{k}_under_db", -12)) for k in ("liner", "legal_id")}
         self.liner_category = mix.get("liner_category", "liners")
         self.id_category = mix.get("legal_id_category", "legal_ids")
         self.fill_category = mix.get("fill_category", "fill")
@@ -416,13 +423,16 @@ class Market:
         # Start the next queued overlay (never during a break).
         if self.overlay is None and self.overlay_queue and not self.in_break:
             path, kind = self.overlay_queue.popleft()
-            self.overlay = ClipPlayer(self.cache, [(path, kind)], self.gains, self._player_event)
-            self.overlay_delay = self.duck_lead
+            under = self.overlay_mix.get(kind) == "under"
+            gains = {**self.gains, kind: self.under_gain[kind]} if under else self.gains
+            self.overlay = ClipPlayer(self.cache, [(path, kind)], gains, self._player_event)
+            self.overlay_under = under
+            self.overlay_delay = 0 if under else self.duck_lead  # nothing to duck first
             self.overlay_kill = False
             self.ov_ramp.value = 1.0
 
         # Network bus.
-        ducking = self.overlay is not None and not self.overlay_kill
+        ducking = self.overlay is not None and not self.overlay_kill and not getattr(self, "overlay_under", False)
         net_target = 0.0 if self.in_break else (self.duck if ducking else 1.0)
         out = net * (self.net_ramp.run(net_target, n) * self.net_gain_db)
 

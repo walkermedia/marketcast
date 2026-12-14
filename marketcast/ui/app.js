@@ -640,6 +640,113 @@ async function icecastForMarket(m, redraw) {
   markDirty(); redraw();
 }
 
+// ---- Audio: upload and manage the files for every category, per market or shared
+function marketList() { return (S.cfg.markets || []).map((m) => (typeof m === "string" ? { id: m } : m)); }
+function allCategories(m) {
+  return Object.keys({ ...(dflt(["market_defaults", "categories"]) || {}), ...(S.cfg.market_defaults?.categories || {}), ...(m?.categories || {}) });
+}
+function catEntries(m, cat) {         // what this market plays for a category: its own pick, else the defaults
+  const own = [].concat(m.categories?.[cat]?.path || []);
+  const fill = (x) => String(x).replace(/\{(\w+)\}/g, (all, k) => (k === "market" ? m.id : (typeof m[k] === "string" ? m[k] : all)));
+  return own.length ? own.map(fill) : catSpec(m, cat);
+}
+function catTemplate(cat) {           // the default folder pattern, e.g. "{market}/liners"
+  const p = getPath(S.cfg, ["market_defaults", "categories", cat, "path"]) ?? dflt(["market_defaults", "categories", cat, "path"]);
+  return [].concat(p || []).map(String);
+}
+VIEWS.audio = () => {
+  const mk = marketList();
+  if (!S.audioMarket || (S.audioMarket !== "_shared" && !mk.some((m) => m.id === S.audioMarket))) S.audioMarket = mk[0]?.id || "_shared";
+  const grid = h("div", { class: "audiogrid" });
+  const m = mk.find((x) => x.id === S.audioMarket);
+  const cards = [];
+  if (m) {
+    for (const cat of allCategories(m)) {
+      const entries = catEntries(m, cat);
+      const folders = entries.filter((p) => !AUDIO_RX.test(p));
+      const picked = entries.length - folders.length;
+      const own = folders.find((f) => catTemplate(cat).some((t) => t.includes("{market}") && t.replace("{market}", m.id) === f)) || folders[0];
+      const tmpl = catTemplate(cat).find((t) => t.includes("{market}") && t.replace("{market}", m.id) === own);
+      const sharedFolder = !!own && !tmpl && !m.categories?.[cat]?.path && !own.split("/").includes(m.id);
+      cards.push(audioCard({ title: cat, folder: own, shared: sharedFolder, also: folders.filter((f) => f !== own), picked: m.categories?.[cat]?.path ? picked : 0,
+        everyMarket: tmpl ? () => [...new Set(marketList().map((x) => { const f = catEntries(x, cat).filter((p) => !AUDIO_RX.test(p)); return f.find((p) => p === tmpl.replace("{market}", x.id)) || f[0]; }).filter(Boolean))] : null }));
+    }
+  } else {
+    const shared = new Set();
+    for (const x of mk.length ? mk : [{ id: "" }]) for (const cat of allCategories(x)) for (const t of catTemplate(cat)) if (!t.includes("{") && !AUDIO_RX.test(t)) shared.add(`${cat}|${t}`);
+    for (const k of [...shared].sort()) { const [cat, folder] = k.split("|"); cards.push(audioCard({ title: cat, folder, shared: true })); }
+    if (!cards.length) cards.push(h("p", { class: "muted" }, "No shared folders are set up. Shared folders are category folders without {market} in them (Market defaults)."));
+  }
+  grid.replaceChildren(...cards);
+  return h("div", {}, h("h1", {}, "Audio"),
+    h("p", { class: "sub" }, "Drop audio files on a category to add them. New files go on air at the next rotation: no save or restart needed. Removed files go to a .trash folder in the media folder, not deleted."),
+    h("div", { class: "panel" }, h("div", { class: "row" },
+      field("Show", h("select", { onchange: (e) => { S.audioMarket = e.target.value; render(); } },
+        ...mk.map((x) => h("option", { value: x.id, selected: x.id === S.audioMarket }, x.name ? `${x.name} (${x.id})` : x.id)),
+        h("option", { value: "_shared", selected: S.audioMarket === "_shared" }, "Shared folders (all markets)"))))),
+    grid);
+};
+function audioCard(o) {
+  const list = h("div", { class: "files" }, h("p", { class: "muted small" }, "Loading…"));
+  const status = h("div", { class: "small muted" });
+  const count = h("span", { class: "muted small" });
+  const every = o.everyMarket ? h("input", { type: "checkbox" }) : null;
+  const inp = h("input", { type: "file", multiple: true, class: "hidden", accept: "audio/*,.wav,.mp3,.mp2,.flac,.m4a,.aac,.ogg,.opus,.aif,.aiff", onchange: () => { send([...inp.files]); inp.value = ""; } });
+  const drop = h("div", { class: "drop", onclick: () => inp.click() }, "Drop audio files here, or click to choose");
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); send([...e.dataTransfer.files]); });
+  const playBtn = (p) => h("button", { class: "icon small ghost", title: "play / stop", onclick: () => {
+    if (player.dataset.p === p && !player.paused) { player.pause(); return; }
+    player.src = mediaUrl(p); player.dataset.p = p; player.play().catch((err) => toast(`Cannot play: ${err.message}`));
+  } }, "▶");
+  async function load() {
+    if (!o.folder) { list.replaceChildren(h("p", { class: "warn small" }, "No folder is set for this category, so files can't be uploaded here. Set one under Market defaults.")); return; }
+    const r = await api(`/api/media?path=${encodeURIComponent(o.folder)}`);
+    const files = r.data?.files || [];
+    count.textContent = `${files.length} file${files.length === 1 ? "" : "s"}`;
+    list.replaceChildren(...(files.length ? files.map((f) => h("div", { class: "fi" }, playBtn(f.path),
+      h("span", { class: "n", title: f.path }, f.name),
+      h("span", { class: "meta" }, `${fmtSize(f.size)} · ${new Date(f.mtime * 1000).toLocaleDateString()}`),
+      h("button", { class: "icon small ghost danger", title: "remove", onclick: async () => {
+        if (!await ask(`Remove ${f.name}?`, `It stops playing and moves to the .trash folder in the media folder (${f.path}).`, "Remove", true)) return;
+        const d = await api("/api/media/delete", { method: "POST", body: { path: f.path } });
+        if (d.ok) { toast(`Removed ${f.name}`); load(); } else toast(`Remove failed: ${d.data?.error || d.status}`, 6000);
+      } }, "✕")))
+      : [h("p", { class: "muted small" }, r.data?.exists === false ? "No files yet (the folder is created on the first upload)." : "No audio files in this folder yet.")]));
+  }
+  async function send(files) {
+    files = files.filter((f) => AUDIO_RX.test(f.name));
+    if (!files.length) return toast("Those aren't audio files (wav, mp3, flac, m4a, aac, ogg, opus, aiff).", 6000);
+    const targets = every?.checked ? o.everyMarket() : [o.folder];
+    let replace = null, done = 0, failed = 0, skipped = 0;
+    const total = files.length * targets.length;
+    for (const folder of targets) for (const file of files) {
+      status.textContent = `Uploading ${done + failed + skipped + 1} of ${total}: ${file.name}${targets.length > 1 ? " → " + folder : ""}…`;
+      const q = `path=${encodeURIComponent(folder)}&name=${encodeURIComponent(file.name)}`;
+      let r = await fetch(`/api/media/upload?${q}`, { method: "POST", body: file, headers: XRW });
+      if (r.status === 409) {
+        if (replace === null) replace = await ask("Replace existing files?", `${file.name} (and maybe others) is already there. Replace files that have the same name?`, "Replace", true);
+        if (!replace) { skipped++; continue; }
+        r = await fetch(`/api/media/upload?${q}&overwrite=1`, { method: "POST", body: file, headers: XRW });
+      }
+      if (r.ok) done++;
+      else { failed++; const d = await r.json().catch(() => ({})); toast(`${file.name}: ${d.error || r.status}`, 8000); }
+    }
+    status.textContent = `${done} uploaded` + (targets.length > 1 ? ` to ${targets.length} markets` : "") + (skipped ? `, ${skipped} kept as they were` : "") + (failed ? `, ${failed} failed` : "") + ".";
+    load();
+  }
+  load();
+  return h("div", { class: "audiocard" },
+    h("h3", {}, o.title, count, o.shared ? h("span", { class: "muted small", title: "every market that uses this folder plays these files" }, "shared by all markets") : null),
+    h("div", { class: "folder" }, o.folder ? `media/${o.folder}` : "no folder"),
+    o.also?.length ? h("div", { class: "small muted" }, `Also plays from: ${o.also.join(", ")}`) : null,
+    o.picked ? h("div", { class: "note small" }, `This market plays only ${o.picked} picked file(s) for ${o.title}. Uploads land in the folder; pick them on the Markets tab (Pick…) to play them.`) : null,
+    drop, inp,
+    every ? h("label", { class: "chk small" }, every, "Upload to every market's folder") : null,
+    status, list);
+}
+
 // ---- Audio picker (browse the media root, preview, upload, pick files per market+category)
 const AUDIO_RX = /\.(wav|mp3|mp2|flac|aac|m4a|ogg|opus|aiff?)$/i;
 const player = new Audio();
@@ -770,6 +877,12 @@ VIEWS.defaults = () => {
         num(["mix", "fade_ms"], "Break crossfade (ms)"), num(["mix", "liner_db"], "Liner (dB)"), num(["mix", "legal_id_db"], "Legal ID (dB)"),
         num(["mix", "spot_db"], "Spots (dB)"), num(["mix", "fill_db"], "Fill (dB)"))),
     h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Legal ID & failsafes"),
+      h("div", { class: "row" },
+        field("How legal IDs mix", sel(md, ["mix", "legal_id_mix"], [["", "over the network (network ducks)"], ["under", "under the network (network stays at full level)"]], { after: render }),
+          "a market can override this: Markets → Other overrides, {\"mix\": {\"legal_id_mix\": \"under\"}}"),
+        md.mix?.legal_id_mix === "under"
+          ? num(["mix", "legal_id_under_db"], "ID level under the network (dB)", "default −12; raise toward 0 if it's too quiet")
+          : null),
       h("div", { class: "row" },
         h("div", {}, chk(md, ["legal_id_failsafe", "enabled"], "Force a legal ID if none aired near the top of the hour", true)),
         field("Deadline (mm:ss)", inp(md, ["legal_id_failsafe", "deadline"], { cls: "time", ph: "02:00" })),

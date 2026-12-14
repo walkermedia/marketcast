@@ -211,6 +211,14 @@ class ConfigStore:
                 ZoneInfo(m.get("timezone", "UTC"))
             except Exception:  # noqa: BLE001
                 errs.append(f"market {mid}: unknown timezone {m.get('timezone')!r}")
+            mix = m.get("mix") or {}
+            for k in ("liner", "legal_id"):
+                v = mix.get(f"{k}_mix")
+                if v is not None and str(v).lower() not in ("over", "under"):
+                    errs.append(f"market {mid}: mix.{k}_mix must be over or under, not {v!r}")
+                u = mix.get(f"{k}_under_db")
+                if u is not None and not isinstance(u, (int, float)):
+                    errs.append(f"market {mid}: mix.{k}_under_db must be a number of dB, like -12")
             try:
                 clocks = build_clocks(m.get("clocks"))
                 if clocks:

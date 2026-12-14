@@ -104,6 +104,25 @@ def test_upload_rules(server):
     assert req(url, data=b"x", method="POST", token=None)[0] == 401
 
 
+def test_remove_moves_to_trash(server):
+    base, media, eng = server
+    call = lambda body: req(f"{base}/api/media/delete", data=json.dumps(body).encode(), method="POST",
+                            headers={"Content-Type": "application/json"})
+    code, body, _ = call({"path": "kabc/legal_ids/id1.wav"})
+    assert code == 200
+    assert not (media / "kabc" / "legal_ids" / "id1.wav").exists()
+    trashed = list((media / ".trash").iterdir())
+    assert len(trashed) == 1 and trashed[0].name.endswith("kabc__legal_ids__id1.wav")
+    assert eng.cache.invalidated[-1].endswith("id1.wav")
+    code, body, _ = req(f"{base}/api/media?path=")
+    assert ".trash" not in [d["name"] for d in json.loads(body)["dirs"]]       # hidden from browsing
+    assert call({"path": "kabc/legal_ids/notes.txt"})[0] == 400                 # audio files only
+    assert call({"path": "../secret.wav"})[0] == 404                            # can't leave the root
+    assert call({"path": json.loads(body)["path"]})[0] == 404                   # not a folder
+    assert call({"path": ".trash/" + trashed[0].name})[0] == 400                # not out of the trash
+    assert req(f"{base}/api/media/delete", data=b"{}", method="POST", token=None)[0] == 401
+
+
 # ---------------------------------------------------------------- accounts
 class Browser:
     """Keeps the session cookie and sends the header our page sends."""

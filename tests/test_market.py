@@ -75,6 +75,33 @@ def test_liner_ducks_network_and_mixes(tmp_path):
     assert abs(level_at(x, 1.8) - 0.5) < 1e-3              # back to full after the 1 s liner
 
 
+def test_legal_id_over_network_by_default(tmp_path):
+    m = make_market(tmp_path)
+    m.cue(Cue("legal_id"))
+    x = run(m, 2.0)
+    assert abs(level_at(x, 0.5) - (0.5 * 10 ** (-20 / 20) + 0.2)) < 1e-3   # network ducked, ID on top
+
+
+def test_legal_id_under_network(tmp_path):
+    m = make_market(tmp_path, legal_id_mix="under", legal_id_under_db=-6)
+    m.cue(Cue("legal_id"))
+    x = run(m, 2.0)
+    under = 0.2 * 10 ** (-6 / 20)
+    assert abs(level_at(x, 0.01) - (0.5 + under)) < 1e-3   # starts at once, no duck lead
+    assert abs(level_at(x, 0.5) - (0.5 + under)) < 1e-3    # network at full level, ID beneath at -6 dB
+    assert abs(level_at(x, 1.8) - 0.5) < 1e-3              # gone after the 1 s ID
+    m.cue(Cue("liner"))                                    # liners still duck as before
+    x = run(m, 0.5)
+    assert abs(level_at(x, 0.3) - (0.5 * 10 ** (-20 / 20) + 0.1)) < 1e-3
+
+
+def test_legal_id_under_default_level(tmp_path):
+    m = make_market(tmp_path, legal_id_mix="under")
+    m.cue(Cue("legal_id"))
+    x = run(m, 1.0)
+    assert abs(level_at(x, 0.5) - (0.5 + 0.2 * 10 ** (-12 / 20))) < 1e-3
+
+
 def test_break_mutes_network_plays_spots_then_fill(tmp_path):
     m = make_market(tmp_path)
     m.cue(Cue("break_start", break_id="A", duration=3.0))

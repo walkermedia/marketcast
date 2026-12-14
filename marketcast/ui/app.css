@@ -95,6 +95,17 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .modal { position: fixed; inset: 0; background: #0007; z-index: 10; display: flex; align-items: center; justify-content: center; padding: 20px; }
 .modal .box { background: var(--panel); border-radius: 12px; padding: 20px; max-width: 560px; width: 100%; box-shadow: 0 10px 40px #0005; }
 .modal .box.wide { max-width: 980px; max-height: calc(100vh - 40px); overflow: auto; }
+.audiogrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+.audiocard { border: 1px solid var(--line); border-radius: 10px; padding: 12px; background: var(--panel); display: flex; flex-direction: column; gap: 8px; }
+.audiocard h3 { margin: 0; font-size: 15px; display: flex; gap: 8px; align-items: baseline; }
+.audiocard .folder { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); word-break: break-all; }
+.drop { border: 2px dashed var(--line); border-radius: 8px; padding: 14px; text-align: center; font-size: 13px; color: var(--muted); cursor: pointer; }
+.drop.over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); color: inherit; }
+.audiocard .files { max-height: 220px; overflow: auto; }
+.audiocard .fi { display: flex; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 6px; font-size: 13px; }
+.audiocard .fi:hover { background: var(--hover, #8881); }
+.audiocard .fi .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audiocard .fi .meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .picker { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; margin-top: 10px; }
 .picker .pane { border: 1px solid var(--line); border-radius: 8px; padding: 8px; min-height: 320px; max-height: 52vh; overflow: auto; }
 .picker .crumbs { display: flex; flex-wrap: wrap; gap: 2px; align-items: center; margin-bottom: 6px; font-size: 13px; }

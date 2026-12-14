@@ -34,9 +34,23 @@ are nearly all of the CPU.
 | Network cue in metadata | Every market does |
 |---|---|
 | `LINER` (opt. `cat=weather`) | Ducks the network (‑12 dB default), plays the next liner from its rotation over it, then unducks. Ignored during a break. |
-| `LEGAL_ID` | Same as a liner, but plays the market's legal ID first in the queue. During a break it plays right after the current spot. |
+| `LEGAL_ID` | Same as a liner, but plays the market's legal ID first in the queue. During a break it plays right after the current spot. With `legal_id_mix: under`, the network stays at full level and the ID plays beneath it instead (see below). |
 | `BREAK_START` (opt. `id=B dur=120`) | Fades and mutes the network, then plays the local break. |
 | `BREAK_END` | Rejoins the network. `cut` (default) rejoins on the cue. `finish` lets the current spot end first. |
+
+**Legal IDs under the network.** By default a legal ID plays over the network,
+which ducks. To have IDs play quietly beneath the network audio, set this in
+**Market defaults → Legal ID & failsafes → How legal IDs mix** (or for one
+market under Markets → Other overrides):
+
+```yaml
+mix:
+  legal_id_mix: under       # over (default) | under
+  legal_id_under_db: -12    # ID level beneath the network; raise toward 0 if it's too quiet
+```
+
+The ID starts at once (there's no duck lead), the network keeps playing at full
+level, and liners keep ducking as before. It applies live.
 
 How a local break gets its content:
 
@@ -230,6 +244,17 @@ apply** writes the file, keeping its comments, with a timestamped backup in
 the streams. If a change needs a restart, the UI asks first: all streams drop
 for a few seconds during one.
 
+**Uploading audio.** The **Audio** tab shows, for the market you choose, one
+card per category: legal IDs, liners, spots, promos, fill, fallback and any you
+add. Each card shows the folder the market plays from and its files. To add audio,
+drop files onto a card (or click it to choose). Tick **Upload to every market's
+folder** to put the same file in every market's folder for that category, for
+example a network-wide liner. New files go on air at the next rotation, with no
+save or restart. ▶ plays a file in the browser. ✕ removes it: the file moves to
+`.trash` in the media folder, so a mistake can be undone by moving it back.
+**Shared folders (all markets)** shows folders every market plays from, such as
+`_shared/fill`.
+
 **Picking legal IDs (or any audio) per market.** In Markets, click **Pick…**
 in the Legal IDs column. You can browse the media folder, play any file in
 the browser, upload files from your computer into the current folder, and tick
@@ -406,6 +431,7 @@ the audio stopped.
 | `GET /api/media?path=kabc/legal_ids` | folders and audio files under the media root (paths can't leave it) |
 | `GET /media/<path>` | the audio file, for preview (Range supported) |
 | `POST /api/media/upload?path=<folder>&name=<file>` | raw file body. Audio types only; returns 409 if the file exists unless `&overwrite=1` |
+| `POST /api/media/delete` | `{"path": "kabc/liners/old.wav"}`: moves the audio file to `.trash/` in the media folder |
 
 `/health` and `/hls/` are open (the 5950s and Docker need them). Everything
 else needs a signed-in user with the right role, or the automation key. Requests
