@@ -141,6 +141,7 @@ class ConfigStore:
         cfg = None
         try:
             cfg = build_config(copy.deepcopy(user), self.base_dir, self.only)
+            cfg["_user_http"] = user.get("http") if isinstance(user.get("http"), dict) else {}
         except Exception as e:  # noqa: BLE001
             errors.append(str(e))
         if cfg:
@@ -211,6 +212,12 @@ class ConfigStore:
                 errs.extend(ConfigStore._check_outputs(m, mounts))
             except Exception as e:  # noqa: BLE001
                 errs.append(f"market {mid}: {e}")
+        from .config import http_port_env
+        pinned = http_port_env()
+        wanted = (cfg.get("_user_http") or {}).get("port")
+        if pinned is not None and wanted not in (None, pinned):
+            warnings.append(f"http.port {wanted} is ignored: this container always listens on {pinned}. "
+                            "To change the address people browse to, change MARKETCAST_PORT on the stack.")
         if cfg["http"].get("token_role") not in (None, "viewer", "operator", "editor", "admin"):
             errs.append("http.token_role must be viewer, operator, editor or admin")
         # Collapse identical per-market messages.

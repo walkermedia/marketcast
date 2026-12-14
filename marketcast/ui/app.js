@@ -890,7 +890,10 @@ VIEWS.output = () => {
         num(c.hls, "hls", "keep_extra", "Extra kept on disk"), num(c.hls, "hls", "start_offset", "EXT-X-START offset"),
         h("div", {}, chk(c.hls, ["metadata"], "Now-playing JSON in #EXTINF", true)))),
     h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Web server & automation"),
-      h("div", { class: "row" }, num(c.http, "http", "port", "Port"),
+      h("div", { class: "row" }, S.doc.http_port_locked
+        ? field("Port inside the container", h("input", { class: "num", value: S.doc.http_port_locked, disabled: true }),
+            "Fixed by the container. To change the port people browse to, set MARKETCAST_PORT on the stack in Portainer (or .env) and redeploy.")
+        : num(c.http, "http", "port", "Port", "changing it needs a restart; if this runs in Docker, change the published port instead"),
         field("Automation key", inp(c.http, ["token"], { type: "password", ph: "none" }), "optional: lets scripts call the API with Authorization: Bearer <key>"),
         field("Key acts as", sel(c.http, ["token_role"], [["", "operator (fire cues)"], ["viewer", "viewer"], ["editor", "editor"], ["admin", "admin"]])))),
     h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Audio cache"),

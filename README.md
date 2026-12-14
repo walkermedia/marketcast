@@ -360,6 +360,12 @@ The repository is private, so Portainer needs a GitHub token to read it.
    accounts and media live in `/srv/marketcast` and are kept. Portainer can also
    redeploy on every push automatically (GitOps updates → polling).
 
+**Ports:** `MARKETCAST_PORT` is the port people and the 5950s browse to. Inside
+the container marketcast always listens on 8080, whatever the web UI or
+`station.yaml` say, so a settings change can't cut the stream off. (With
+`network_mode: host` there is no mapping: set `MARKETCAST_HTTP_PORT` in the
+compose file instead.)
+
 For Livewire input, uncomment `network_mode: host` in `docker-compose.yml` (and
 remove `ports:`) so the container can receive multicast on the Livewire VLAN.
 

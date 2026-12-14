@@ -18,11 +18,14 @@ services:
     # Livewire/AES67 input is multicast: the container must sit on the Livewire VLAN.
     # Easiest is host networking (then drop `ports:`), or a macvlan network on that NIC.
     # network_mode: host
+    # With host networking there is no port mapping: marketcast listens directly on
+    # MARKETCAST_HTTP_PORT (default 8080). Set it below to use another port.
     environment:
       CONFIG: /config/station.yaml
       # SOURCE_URL: http://channelq-origin:8000/channelq,http://channelq-backup:8000/channelq
       API_TOKEN: ${API_TOKEN:-}        # optional automation key for scripts; people sign in with accounts
       # MARKETS: kabc,wxyz,kdal
+      # MARKETCAST_HTTP_PORT: "8095"   # only with network_mode: host; otherwise leave it and use MARKETCAST_PORT
     volumes:
       - ${MARKETCAST_CONFIG:-./config}:/config          # read-write so the web UI can save (backups in config/.backups)
       - ${MARKETCAST_MEDIA:-/srv/marketcast/media}:/media   # liners, IDs, spots, traffic logs (rsync/SMB drop; read-write so the UI can upload; add :ro to forbid)

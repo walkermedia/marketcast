@@ -87,6 +87,16 @@ def _under(root: str, p: str) -> str:
     return p if os.path.isabs(p) else os.path.join(root, p)
 
 
+def http_port_env() -> int | None:
+    """MARKETCAST_HTTP_PORT (set by the Docker image) pins the port the web server listens on."""
+    v = os.environ.get("MARKETCAST_HTTP_PORT", "").strip()
+    if not v:
+        return None
+    if not v.isdigit() or not 0 < int(v) < 65536:
+        raise ValueError(f"MARKETCAST_HTTP_PORT={v!r} is not a port number")
+    return int(v)
+
+
 def load_config(path: str, only_markets: list[str] | None = None) -> dict:
     with open(path, encoding="utf-8") as f:
         user = yaml.safe_load(f) or {}
@@ -110,6 +120,10 @@ def build_config(user: dict, base_dir: str, only_markets: list[str] | None = Non
         cfg["source"]["urls"] = [u.strip() for u in os.environ["SOURCE_URL"].split(",") if u.strip()]
     if os.environ.get("API_TOKEN"):
         cfg["http"]["token"] = os.environ["API_TOKEN"]
+    if http_port_env() is not None:
+        # In a container the listening port is part of the deployment (port mapping,
+        # health check), not something the web UI may change.
+        cfg["http"]["port"] = http_port_env()
 
     raw_markets = list(cfg.get("markets") or [])
     if cfg.get("markets_dir"):

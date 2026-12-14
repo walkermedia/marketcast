@@ -40,7 +40,7 @@ import zoneinfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .auth import ROLES, AuthError, UserStore, allowed
-from .config import DEFAULTS
+from .config import DEFAULTS, http_port_env
 from .configstore import ConfigStore
 from .library import AUDIO_EXTS
 from .triggers import ACTIONS, Cue
@@ -355,7 +355,8 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
                 return self._json(200, {"path": store.path, "writable": store.writable, "yaml": text,
                                         "config": user, "defaults": DEFAULTS, "timezones": _TIMEZONES,
                                         "actions": sorted(ACTIONS), "generation": engine.config_generation,
-                                        "running_markets": [m.id for m in engine.markets]})
+                                        "running_markets": [m.id for m in engine.markets],
+                                        "http_port_locked": http_port_env()})
             self._send(404, b"not found", "text/plain")
 
         # ------------------------------------------------------------ POST
