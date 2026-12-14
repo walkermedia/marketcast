@@ -23,13 +23,15 @@ log = logging.getLogger(__name__)
 
 
 class Engine:
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, cache: AudioCache | None = None):
         self.cfg = cfg
+        net = cfg.get("_network") or {"id": "main", "name": "main"}
+        self.network, self.network_name = net["id"], net["name"]
         e = cfg["engine"]
         self.block = int(SR * e["block_ms"] / 1000)
         self.lookahead = float(e.get("prefetch_lookahead_s", 180))
         c = cfg["cache"]
-        self.cache = AudioCache(c["budget_mb"], c["workers"], c.get("normalize_lufs"))
+        self.cache = cache or AudioCache(c["budget_mb"], c["workers"], c.get("normalize_lufs"))
         data_dir = cfg["data_dir"]
         state_dir = os.path.join(data_dir, "state")
         os.makedirs(state_dir, exist_ok=True)
@@ -98,6 +100,7 @@ class Engine:
             raise RuntimeError(done["error"])
 
     def _apply_config(self, new_cfg: dict) -> None:
+        self.network_name = (new_cfg.get("_network") or {}).get("name", self.network_name)
         by_id = {m["id"]: m for m in new_cfg["markets"]}
         new_cfg["markets"] = [by_id[m.id] for m in self.markets if m.id in by_id]
         rejoin = self._feed_sends_rejoin(new_cfg)
@@ -154,7 +157,7 @@ class Engine:
             m.cue(cue, now)
 
     def run(self) -> None:
-        log.info("engine: %d markets, block %d ms", len(self.markets), self.block * 1000 // SR)
+        log.info("engine %s: %d markets, block %d ms", self.network_name, len(self.markets), self.block * 1000 // SR)
         self.source.start()
         if self.gpio:
             self.gpio.start()
@@ -273,6 +276,7 @@ class Engine:
 
     def status(self) -> dict:
         return {
+            "network": self.network, "network_name": self.network_name,
             "uptime_s": int(time.time() - self.started),
             "markets": len(self.markets),
             "mix_load_pct": round(self.load_avg * 100, 1),

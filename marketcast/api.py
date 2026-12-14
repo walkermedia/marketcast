@@ -12,6 +12,7 @@ GET  /api/users                (admin) list users
 POST /api/users                (admin) {"action": "add|update|remove|revoke", "username", "role", "password"}
 POST /api/cue                  {"action": "liner|legal_id|break_start|break_end|break_toggle",
                                 "markets": ["kabc", ...] (optional, default all),
+                                "network": "channelq" (optional: every market of one network),
                                 "duration": 120, "break_id": "A", "category": "weather"}
 GET  /api/config               the station YAML (text + parsed) and defaults, for the editor
 POST /api/config/validate      {"config": {...}} or {"yaml": "..."} -> errors / warnings / restart needed
@@ -377,6 +378,8 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
                                         "config": user, "defaults": DEFAULTS, "timezones": _TIMEZONES,
                                         "actions": sorted(ACTIONS), "generation": engine.config_generation,
                                         "running_markets": [m.id for m in engine.markets],
+                                        "running_by_network": {e.network: [m.id for m in e.markets]
+                                                               for e in getattr(engine, "engines", [])},
                                         "http_port_locked": http_port_env()})
             self._send(404, b"not found", "text/plain")
 
@@ -487,13 +490,18 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
                 markets = body.get("markets")
                 if isinstance(markets, str):
                     markets = [markets]
-                engine.inject(cue, markets)
+                network = body.get("network") or None
+                if network and not markets:
+                    engine.inject(cue, None, network=network)
+                else:
+                    engine.inject(cue, markets)
             except KeyError as e:
                 return self._json(404, {"error": str(e)})
             except (ValueError, TypeError) as e:
                 return self._json(400, {"error": str(e)})
-            log.info("api cue %s -> %s by %s", action, markets or "all markets", self._by())
-            return self._json(202, {"queued": action, "markets": markets or "all"})
+            target = markets or (f"network {network}" if network else "all markets")
+            log.info("api cue %s -> %s by %s", action, target, self._by())
+            return self._json(202, {"queued": action, "markets": markets or "all", "network": network})
 
         def _config(self, body: dict, save: bool):
             if not store:

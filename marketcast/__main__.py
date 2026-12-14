@@ -9,8 +9,8 @@ import signal
 import sys
 
 from .api import start_http
-from .config import load_config
-from .engine import Engine
+from .config import load_config, load_networks
+from .station import Station
 from .privs import drop_root
 
 
@@ -111,8 +111,9 @@ def main(argv=None) -> int:
     if not os.path.exists(args.config):
         logging.getLogger("marketcast").error("can't start without %s (see the error above)", args.config)
         return 2
-    cfg = load_config(args.config, only)
-    engine = Engine(cfg)
+    cfgs = load_networks(args.config, only)
+    cfg = cfgs[0]
+    engine = Station(cfgs)
 
     if args.check:
         bad = 0

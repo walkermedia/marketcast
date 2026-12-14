@@ -1,9 +1,25 @@
-"""Config loading: defaults <- station YAML <- market_defaults <- each market."""
+"""Config loading: defaults <- station YAML <- market_defaults <- each market.
+
+One file can describe several radio networks:
+
+  media_root / data_dir / output_dir / http / hls / cache    shared by every network
+  networks:
+    - id: channelq                 # letters, digits, - and _
+      name: ChannelQ
+      source: {...}                # each network: its own feed, cues, clocks,
+      triggers: [...]              # schedule, market defaults and markets
+      gpio / udp / engine / clocks / schedule / market_defaults / markets
+
+Other keys at the top level are defaults every network inherits (a network's own
+value wins). A file without `networks:` is one network called "main", as before.
+Market ids must be unique across all networks (they name the streams: /hls/<id>/).
+"""
 from __future__ import annotations
 
 import copy
 import glob
 import os
+import re
 
 import yaml
 
@@ -51,6 +67,9 @@ DEFAULTS = {
             "spots": {"path": "{market}/spots"},
             "fill": {"path": "{market}/fill", "mode": "shuffle"},
             "fallback": {"path": "{market}/fallback", "mode": "shuffle"},
+            # Played as the last item of every local break, then the network returns.
+            # Empty (the default) = breaks end straight back to the network.
+            "rejoin": {"path": ["{market}/rejoin", "_shared/rejoin"], "mode": "shuffle"},
         },
         "traffic_dir": "{market}/traffic",
         "mix": {},
@@ -98,16 +117,87 @@ def http_port_env() -> int | None:
     return int(v)
 
 
-def load_config(path: str, only_markets: list[str] | None = None) -> dict:
+SHARED_KEYS = ("media_root", "data_dir", "output_dir", "http", "hls", "cache")
+NOT_INHERITED = ("markets", "markets_dir", "networks")
+_NET_ID = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+
+
+def network_user_configs(user: dict) -> list[tuple[str, str, dict]]:
+    """Split a user config into (network id, name, that network's user config).
+
+    Each network's config = shared keys + top-level defaults + its own section."""
+    if not isinstance(user, dict):
+        raise ValueError("config must be a mapping at the top level")
+    nets = user.get("networks")
+    if nets is None:
+        return [("main", str(user.get("name") or "main"), user)]
+    if not isinstance(nets, list) or not nets:
+        raise ValueError("networks: must be a list with at least one network")
+    shared = {k: user[k] for k in SHARED_KEYS if k in user}
+    inherited = {k: v for k, v in user.items() if k not in SHARED_KEYS and k not in NOT_INHERITED and k != "name"}
+    out, seen = [], set()
+    for i, n in enumerate(nets, 1):
+        if not isinstance(n, dict):
+            raise ValueError(f"networks: entry {i} must be a mapping with an id")
+        nid = str(n.get("id") or "")
+        if not _NET_ID.match(nid):
+            raise ValueError(f"networks: entry {i} needs an id of letters, digits, - or _ (got {nid!r})")
+        if nid in seen:
+            raise ValueError(f"networks: duplicate network id {nid!r}")
+        seen.add(nid)
+        own = {k: v for k, v in n.items() if k not in ("id", "name")}
+        bad = [k for k in own if k in SHARED_KEYS]
+        if bad:
+            raise ValueError(f"network {nid}: {', '.join(bad)} is shared by every network; set it at the top level")
+        merged = deep_merge(inherited, own)
+        for k in ("triggers",):  # lists: the network's own replaces the inherited one
+            if k in own:
+                merged[k] = own[k]
+        out.append((nid, str(n.get("name") or nid), {**shared, **merged}))
+    return out
+
+
+def build_networks(user: dict, base_dir: str, only_markets: list[str] | None = None) -> list[dict]:
+    """Every network's full config (see build_config), each tagged with _network {id, name}."""
+    parts = network_user_configs(user)
+    multi = "networks" in user
+    cfgs, owner = [], {}
+    for nid, name, nuser in parts:
+        try:
+            cfg = build_config(nuser, base_dir, only_markets, allow_empty=multi, env_source=not multi)
+        except ValueError as e:
+            raise ValueError(f"network {nid}: {e}" if multi else str(e)) from None
+        for m in cfg["markets"]:
+            if m["id"] in owner:
+                raise ValueError(f"market id {m['id']!r} is used by networks {owner[m['id']]} and {nid}: "
+                                 "market ids must be unique (they name the streams)")
+            owner[m["id"]] = nid
+        cfg["_network"] = {"id": nid, "name": name}
+        cfgs.append(cfg)
+    if not any(c["markets"] for c in cfgs):
+        raise ValueError("no markets configured (check `markets`, `markets_dir` or MARKETS env)")
+    if only_markets or os.environ.get("MARKETS"):
+        cfgs = [c for c in cfgs if c["markets"]] or cfgs  # sharding: skip networks with nothing to run here
+    return cfgs
+
+
+def load_networks(path: str, only_markets: list[str] | None = None) -> list[dict]:
     with open(path, encoding="utf-8") as f:
         user = yaml.safe_load(f) or {}
-    cfg = build_config(user, os.path.dirname(os.path.abspath(path)), only_markets)
-    cfg["_path"] = os.path.abspath(path)
-    cfg["_only"] = only_markets
-    return cfg
+    cfgs = build_networks(user, os.path.dirname(os.path.abspath(path)), only_markets)
+    for c in cfgs:
+        c["_path"] = os.path.abspath(path)
+        c["_only"] = only_markets
+    return cfgs
 
 
-def build_config(user: dict, base_dir: str, only_markets: list[str] | None = None) -> dict:
+def load_config(path: str, only_markets: list[str] | None = None) -> dict:
+    """The first (or only) network's config. Multi-network callers use load_networks."""
+    return load_networks(path, only_markets)[0]
+
+
+def build_config(user: dict, base_dir: str, only_markets: list[str] | None = None,
+                 allow_empty: bool = False, env_source: bool = True) -> dict:
     """Merge a user config (as parsed from YAML) over the defaults and expand every market."""
     if not isinstance(user, dict):
         raise ValueError("config must be a mapping at the top level")
@@ -117,7 +207,7 @@ def build_config(user: dict, base_dir: str, only_markets: list[str] | None = Non
     for key, env in (("media_root", "MEDIA_ROOT"), ("data_dir", "DATA_DIR"), ("output_dir", "HLS_DIR")):
         if os.environ.get(env):
             cfg[key] = os.environ[env]
-    if os.environ.get("SOURCE_URL"):
+    if env_source and os.environ.get("SOURCE_URL"):
         cfg["source"]["urls"] = [u.strip() for u in os.environ["SOURCE_URL"].split(",") if u.strip()]
     if os.environ.get("API_TOKEN"):
         cfg["http"]["token"] = os.environ["API_TOKEN"]
@@ -164,7 +254,7 @@ def build_config(user: dict, base_dir: str, only_markets: list[str] | None = Non
             merged["traffic_dir"] = _under(root, merged["traffic_dir"])
             merged["traffic_media_dir"] = _under(root, merged.get("traffic_media_dir") or f"{mid}/spots")
         markets.append(merged)
-    if not markets:
+    if not markets and not allow_empty:
         raise ValueError("no markets configured (check `markets`, `markets_dir` or MARKETS env)")
     cfg["markets"] = markets
     return cfg

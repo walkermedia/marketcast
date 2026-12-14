@@ -12,7 +12,12 @@ const S = {
   clock: null,      // selected clock name
   timer: null,
   marketFilter: "",
+  net: localStorage.getItem("mc.net") || null,   // network being edited (multi-network configs)
 };
+// Settings every network shares; everything else belongs to a network.
+const SHARED_KEYS = ["media_root", "data_dir", "output_dir", "http", "hls", "cache"];
+// Tabs that edit one network: they show the network picker.
+const NET_TABS = ["clocks", "schedule", "markets", "audio", "defaults", "inputs", "output"];
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const DAY_ALIASES = { weekdays: DAYS.slice(0, 5), weekends: DAYS.slice(5), daily: DAYS, all: DAYS };
 const ACTION_LABEL = { break_start: "Break start", break_end: "Rejoin (break end)", break_toggle: "Break start/end (toggle)",
@@ -71,7 +76,26 @@ function setPath(o, path, v) {
   const last = path[path.length - 1];
   if (v === undefined || v === "" || v === null) delete cur[last]; else cur[last] = v;
 }
-function dflt(path) { return getPath(S.doc?.defaults || {}, path); }
+function isObj(x) { return !!x && typeof x === "object" && !Array.isArray(x); }
+function deepMerge(a, b) {
+  if (b === undefined) return a;
+  if (!isObj(a) || !isObj(b)) return b;
+  const o = { ...a };
+  for (const [k, v] of Object.entries(b)) o[k] = deepMerge(a[k], v);
+  return o;
+}
+function multi() { return Array.isArray(S.cfg?.networks); }
+function NC() {                      // the config object the network tabs edit
+  if (!multi()) return S.cfg;
+  const n = S.cfg.networks;
+  return n.find((x) => x.id === S.net) || n[0] || {};
+}
+function netLabel(n) { return n?.name || n?.id || "network"; }
+function dflt(path) {                // what applies when the network leaves a setting blank
+  const d = getPath(S.doc?.defaults || {}, path);
+  if (!multi() || SHARED_KEYS.includes(path[0])) return d;
+  return deepMerge(d, getPath(S.cfg, path));  // top-level keys are defaults every network inherits
+}
 function toast(msg, ms = 3500) {
   const t = $("#toast"); t.textContent = msg; t.classList.remove("hidden");
   clearTimeout(t._t); t._t = setTimeout(() => t.classList.add("hidden"), ms);
@@ -186,7 +210,20 @@ function markDirty() {
   $("#savebar").classList.toggle("hidden", !S.dirty);
   $("#issues").replaceChildren();
   if (S.dirty) {
-    const ch = Object.keys({ ...S.cfg, ...S.doc.config }).filter((k) => !same(S.cfg[k], S.doc.config[k]));
+    let ch = Object.keys({ ...S.cfg, ...S.doc.config }).filter((k) => !same(S.cfg[k], S.doc.config[k]));
+    if (multi() && !S.doc.config.networks) {
+      ch = ["now several networks", ...S.cfg.networks.slice(1).map((n) => `${netLabel(n)}: new network`)];
+    } else if (multi() && ch.includes("networks")) {
+      ch = ch.filter((k) => k !== "networks");
+      const old = S.doc.config.networks || [];
+      for (const n of S.cfg.networks) {
+        const o = old.find((x) => x.id === n.id);
+        if (!o) { ch.push(`${netLabel(n)}: new network`); continue; }
+        const ks = Object.keys({ ...n, ...o }).filter((k) => !same(n[k], o[k]));
+        if (ks.length) ch.push(`${netLabel(n)}: ${ks.join(", ")}`);
+      }
+      for (const o of old) if (!S.cfg.networks.find((n) => n.id === o.id)) ch.push(`${netLabel(o)}: removed`);
+    }
     $("#changed").textContent = ch.length ? `(${ch.join(", ")})` : "";
   }
 }
@@ -243,7 +280,10 @@ async function loadConfig() {
   S.doc.config = clone(S.cfg);  // compare against the normalized form
 }
 function normalize() {
-  const c = S.cfg;
+  for (const c of multi() ? [S.cfg, ...S.cfg.networks] : [S.cfg]) normalizeNet(c);
+  if (multi() && !S.cfg.networks.find((n) => n.id === S.net)) S.net = S.cfg.networks[0]?.id || null;
+}
+function normalizeNet(c) {
   c.markets = (c.markets || []).map((m) => (typeof m === "object" ? m : { id: String(m) }));
   for (const clk of Object.values(c.clocks || {})) {
     clk.breaks = (clk.breaks || []).map((b) => {
@@ -298,22 +338,22 @@ const VIEWS = {};
 // ---- Status
 VIEWS.status = () => {
   const root = h("div", {}, h("h1", {}, "Status"), h("p", { class: "sub" }, "Live view of the network feed and every market. Refreshes every 2 seconds."),
-    h("div", { id: "stcards", class: "cards" }), h("div", { id: "feederr" }), h("div", { class: "panel" }, h("div", { class: "row" },
-      h("strong", {}, "All markets:"), can("operator") ? cueButtons(null) : h("span", { class: "muted small" }, "(manual cues need the operator role)"),
+    h("div", { id: "stcards" }), h("div", { id: "feederr" }), h("div", { class: "panel" }, h("div", { class: "row" },
+      h("strong", {}, S.status?.multi ? "Every network:" : "All markets:"), can("operator") ? cueButtons(null) : h("span", { class: "muted small" }, "(manual cues need the operator role)"),
       can("editor") ? h("button", { class: "small danger right", onclick: restartEngine }, "Restart engine") : null), ), h("div", { class: "panel", id: "sttable" }, "Loading…"));
   refreshStatus();
   return root;
 };
-function cueButtons(mid) {
+function cueButtons(mid, net = null, netName = "") {
   const send = async (action, extra = {}) => {
     const label = ACTION_LABEL[action] || action;
-    const who = mid || "ALL markets";
+    const who = mid || (net ? `all ${netName} markets` : "ALL markets");
     if (action.startsWith("break") && !mid) {
-      const v = await modal(`${label} — all markets?`, `This sends "${label}" to every market right now.`,
+      const v = await modal(`${label} — ${who}?`, `This sends "${label}" to ${net ? `every ${netName} market` : "every market"} right now.`,
         [{ label: "Cancel", value: 0, cls: "ghost" }, { label: "Send", value: 1, cls: "primary" }]);
       if (!v) return;
     }
-    const r = await api("/api/cue", { method: "POST", body: { action, markets: mid ? [mid] : undefined, ...extra } });
+    const r = await api("/api/cue", { method: "POST", body: { action, markets: mid ? [mid] : undefined, network: !mid && net ? net : undefined, ...extra } });
     toast(r.ok ? `${label} → ${who}` : `Failed: ${r.data?.error || r.status}`);
     setTimeout(refreshStatus, 300);
   };
@@ -338,10 +378,47 @@ async function refreshStatus() {
   S.status = st;
   updateHealth();
   const ur = $("#udprecent");
-  if (ur) ur.replaceChildren(...udpRecentRows(st.udp));
+  if (ur) ur.replaceChildren(...udpRecentRows(netStatus()?.udp));
   if (S.tab !== "status") return;
-  const src = st.source, buf = src.buffer;
   const card = (k, v, d, cls = "") => h("div", { class: "card" }, h("div", { class: "k" }, k), h("div", { class: "v " + cls }, v), d ? h("div", { class: "d" }, d) : null);
+  const nets = st.networks || [st];
+  const engineCard = card("Engine", `${st.markets} markets` + (st.multi ? ` · ${nets.length} networks` : ""), `mix load ${st.mix_load_pct}% · up ${fmtUp(st.uptime_s)}`);
+  if (st.multi) {
+    $("#stcards")?.replaceChildren(...nets.map((n) => h("div", { class: "netsec" },
+      h("h2", {}, n.network_name, h("span", { class: "muted small" }, `  ${n.markets} market${n.markets === 1 ? "" : "s"}`)),
+      h("div", { class: "cards" }, ...netCards(n, card)))), h("div", { class: "cards" }, engineCard));
+  } else {
+    $("#stcards")?.replaceChildren(h("div", { class: "cards" }, ...netCards(nets[0], card), engineCard));
+  }
+  const fe = $("#feederr");
+  if (fe) fe.replaceChildren(...nets.filter((n) => !n.source.connected && n.source.last_error).map((n) =>
+    h("div", { class: "note" }, h("strong", {}, st.multi ? `${n.network_name} feed: ` : "Network feed: "), n.source.last_error)));
+  const rowFor = (m) => { try { return statusRow(m); } catch (e) {
+    console.error("status row", m.id, e);
+    return h("tr", {}, h("td", {}, h("strong", {}, m.name || m.id)), h("td", { colspan: 6, class: "bad small" }, `Couldn't show this market's status: ${e.message}`));
+  } };
+  let rows;
+  if (st.multi) {
+    rows = [];
+    for (const n of nets) {
+      const ms = st.market_status.filter((m) => m.network === n.network);
+      rows.push(h("tr", { class: "grp" }, h("td", { colspan: 6 }, h("strong", {}, n.network_name),
+        h("span", { class: "muted small" }, ms.length ? "" : "  no markets yet")),
+        h("td", {}, can("operator") && ms.length ? cueButtons(null, n.network, n.network_name) : "")));
+      rows.push(...ms.map(rowFor));
+    }
+  } else rows = st.market_status.map(rowFor);
+  $("#sttable")?.replaceChildren(h("table", {}, h("thead", {}, h("tr", {}, ["Market", "Local", "Mode", "Now", "Next break", "Outputs", "Manual cue"].map((x) => h("th", {}, x)))),
+    h("tbody", {}, rows)));
+}
+function netStatus() {               // status of the network being edited
+  const st = S.status;
+  if (!st) return null;
+  if (!multi()) return st.networks?.[0] || st;
+  return (st.networks || []).find((n) => n.network === NC().id) || null;
+}
+function netCards(st, card) {
+  const src = st.source, buf = src.buffer;
   const cards = [
     card("Network feed", src.connected ? "Connected" : "Down", `${src.type} · ${src.url || ""}`, src.connected ? "ok" : "bad"),
     card("Buffer", buf.running ? `${buf.buffered_s.toFixed(2)} s` : "Priming", `underruns ${buf.underruns} · drift fixes ${buf.drift_corrections ?? 0}`),
@@ -353,16 +430,7 @@ async function refreshStatus() {
   if (st.gpio) cards.push(card("GPIO node", st.gpio.connected ? "Connected" : "Down", `${st.gpio.host} · ${st.gpio.events} relay events`, st.gpio.connected ? "ok" : "bad"));
   if (st.udp) cards.push(card("UDP cues", st.udp.listening ? "Listening" : "Down", st.udp.listening ? `port ${st.udp.listen.split(":").pop()} · ${st.udp.received} messages · ${st.udp.events} cues` : st.udp.error || "", st.udp.listening ? "ok" : "bad"));
   cards.push(card("Last cue", src.last_cue ? src.last_cue.action : "—", src.last_cue ? `${src.last_cue.raw} · ${new Date(src.last_cue.at * 1000).toLocaleTimeString()}` : ""));
-  cards.push(card("Engine", `${st.markets} markets`, `mix load ${st.mix_load_pct}% · up ${fmtUp(st.uptime_s)}`));
-  $("#stcards")?.replaceChildren(...cards);
-  const fe = $("#feederr");
-  if (fe) fe.replaceChildren(...(!src.connected && src.last_error ? [h("div", { class: "note" }, h("strong", {}, "Network feed: "), src.last_error)] : []));
-  const rows = st.market_status.map((m) => { try { return statusRow(m); } catch (e) {
-    console.error("status row", m.id, e);
-    return h("tr", {}, h("td", {}, h("strong", {}, m.name || m.id)), h("td", { colspan: 6, class: "bad small" }, `Couldn't show this market's status: ${e.message}`));
-  } });
-  $("#sttable")?.replaceChildren(h("table", {}, h("thead", {}, h("tr", {}, ["Market", "Local", "Mode", "Now", "Next break", "Outputs", "Manual cue"].map((x) => h("th", {}, x)))),
-    h("tbody", {}, rows)));
+  return cards;
 }
 function statusRow(m) {
   {
@@ -412,7 +480,7 @@ async function updateHealth() {
 
 // ---- Clocks
 VIEWS.clocks = () => {
-  const c = S.cfg; c.clocks = c.clocks || {};
+  const c = NC(); c.clocks = c.clocks || {};
   const names = Object.keys(c.clocks);
   if (!S.clock || !c.clocks[S.clock]) S.clock = names[0] || null;
   const sends = rejoinGuess();
@@ -427,7 +495,7 @@ VIEWS.clocks = () => {
     h("div", { class: "cols" }, h("div", {}, list), right));
 };
 function rejoinGuess() {
-  const c = S.cfg; const ends = ["break_end", "break_toggle"];
+  const c = NC(); const ends = ["break_end", "break_toggle"];
   if (c.engine?.expect_rejoin != null) return !!c.engine.expect_rejoin;
   if (c.gpio?.host || c.udp?.port) return [...(c.gpio?.host ? c.gpio.map || [] : []), ...(c.udp?.port ? c.udp.map || [] : [])].some((r) => ends.includes(r.action));
   if ((c.source?.type || "icecast") === "icecast") return (c.triggers || dflt(["triggers"]) || []).some((r) => ends.includes(r.action));
@@ -436,12 +504,12 @@ function rejoinGuess() {
 async function addClock() {
   const name = await askText("New clock", "Name (e.g. weekday, weekend, overnight)");
   if (!name) return;
-  if (S.cfg.clocks[name]) return toast("A clock with that name already exists.");
-  S.cfg.clocks[name] = { breaks: [] }; S.clock = name; markDirty(); render();
+  if (NC().clocks[name]) return toast("A clock with that name already exists.");
+  NC().clocks[name] = { breaks: [] }; S.clock = name; markDirty(); render();
 }
 function clockEditor(name) {
-  const clk = S.cfg.clocks[name]; clk.breaks = clk.breaks || [];
-  const cats = Object.keys({ ...(dflt(["market_defaults", "categories"]) || {}), ...(S.cfg.market_defaults?.categories || {}) });
+  const clk = NC().clocks[name]; clk.breaks = clk.breaks || [];
+  const cats = Object.keys({ ...(dflt(["market_defaults", "categories"]) || {}), ...(NC().market_defaults?.categories || {}) });
   const usedBy = scheduleUse(name);
   const tl = h("div", { class: "timeline" });
   const drawTL = () => {
@@ -462,8 +530,8 @@ function clockEditor(name) {
       h("span", { class: "muted small" }, usedBy.length ? `used by: ${usedBy.join(", ")}` : "not used by the schedule"),
       h("span", { class: "right" }),
       h("button", { class: "small", onclick: async () => { const n = await askText("Rename clock", "New name", name); if (!n || n === name) return; renameClock(name, n); } }, "Rename"),
-      h("button", { class: "small", onclick: async () => { const n = await askText("Duplicate clock", "Name for the copy", name + "_copy"); if (!n) return; S.cfg.clocks[n] = clone(clk); S.clock = n; markDirty(); render(); } }, "Duplicate"),
-      h("button", { class: "small danger", onclick: async () => { if (usedBy.length) return toast("Remove it from the schedule first."); if (!(await ask(`Delete clock ${name}?`, "Its breaks are removed from the config when you save.", "Delete", true))) return; delete S.cfg.clocks[name]; S.clock = null; markDirty(); render(); } }, "Delete")),
+      h("button", { class: "small", onclick: async () => { const n = await askText("Duplicate clock", "Name for the copy", name + "_copy"); if (!n) return; NC().clocks[n] = clone(clk); S.clock = n; markDirty(); render(); } }, "Duplicate"),
+      h("button", { class: "small danger", onclick: async () => { if (usedBy.length) return toast("Remove it from the schedule first."); if (!(await ask(`Delete clock ${name}?`, "Its breaks are removed from the config when you save.", "Delete", true))) return; delete NC().clocks[name]; S.clock = null; markDirty(); render(); } }, "Delete")),
     tl,
     h("table", {}, h("thead", {}, h("tr", {}, ["Name", "At (mm:ss)", "Length (m:ss)", "Break ID", "Match ±s", "Legal ID", "Local content", ""].map((x) => h("th", {}, x)))), tbody),
     h("div", { class: "row", style: "margin-top:10px" },
@@ -490,15 +558,15 @@ function breakRow(clk, b, i, cats, redraw, redrawAll) {
     h("td", {}, h("button", { class: "icon small danger", title: "delete break", onclick: () => { clk.breaks.splice(i, 1); markDirty(); redrawAll(); } }, "✕")));
 }
 function scheduleUse(name) {
-  const s = S.cfg.schedule || {}; const out = [];
+  const s = NC().schedule || {}; const out = [];
   if (s.default === name) out.push("default");
   (s.rules || []).forEach((r, i) => { if (r.clock === name) out.push(`rule ${i + 1}`); });
   return out;
 }
 function renameClock(old, nw) {
-  if (S.cfg.clocks[nw]) return toast("That name is taken.");
-  const c = {}; for (const [k, v] of Object.entries(S.cfg.clocks)) c[k === old ? nw : k] = v; S.cfg.clocks = c;
-  const s = S.cfg.schedule || {}; if (s.default === old) s.default = nw;
+  if (NC().clocks[nw]) return toast("That name is taken.");
+  const c = {}; for (const [k, v] of Object.entries(NC().clocks)) c[k === old ? nw : k] = v; NC().clocks = c;
+  const s = NC().schedule || {}; if (s.default === old) s.default = nw;
   for (const r of s.rules || []) if (r.clock === old) r.clock = nw;
   S.clock = nw; markDirty(); render();
 }
@@ -520,7 +588,7 @@ function parseHours(spec) {
   return out;
 }
 VIEWS.schedule = () => {
-  const c = S.cfg; c.schedule = c.schedule || {}; const s = c.schedule; s.rules = s.rules || [];
+  const c = NC(); c.schedule = c.schedule || {}; const s = c.schedule; s.rules = s.rules || [];
   const clocks = Object.keys(c.clocks || {});
   const colors = Object.fromEntries(clocks.map((n, i) => [n, `var(--c${i % 6})`]));
   const grid = h("div", { class: "grid" });
@@ -561,8 +629,9 @@ VIEWS.schedule = () => {
 
 // ---- Markets
 VIEWS.markets = () => {
-  const c = S.cfg; c.markets = c.markets || [];
-  const running = new Set(S.doc.running_markets || []);
+  const c = NC(); c.markets = c.markets || [];
+  const byNet = S.doc.running_by_network;      // a market only counts as running on the network that runs it
+  const running = new Set(byNet && multi() ? byNet[NC().id] || [] : S.doc.running_markets || []);
   const tzl = h("datalist", { id: "tzlist" }, (S.doc.timezones || []).map((z) => h("option", { value: z })));
   const tbody = h("tbody");
   const draw = () => tbody.replaceChildren(...c.markets.map((m, i) => ({ m, i }))
@@ -580,7 +649,7 @@ VIEWS.markets = () => {
       return h("tr", {},
         h("td", {}, inp(m, ["id"], { cls: "num", ph: "id" })),
         h("td", {}, inp(m, ["name"], { ph: m.id })),
-        h("td", {}, h("input", { list: "tzlist", value: m.timezone || "", placeholder: S.cfg.market_defaults?.timezone || dflt(["market_defaults", "timezone"]),
+        h("td", {}, h("input", { list: "tzlist", value: m.timezone || "", placeholder: NC().market_defaults?.timezone || dflt(["market_defaults", "timezone"]),
           oninput: (e) => { setPath(m, ["timezone"], e.target.value.trim() || undefined); markDirty(); } })),
         h("td", { class: "small" }, outputsPicker(m, draw)),
         idCell,
@@ -610,7 +679,7 @@ VIEWS.markets = () => {
 };
 
 function defaultOutputs() {
-  return [].concat(S.cfg.market_defaults?.outputs ?? dflt(["market_defaults", "outputs"]) ?? ["hls"]);
+  return [].concat(NC().market_defaults?.outputs ?? dflt(["market_defaults", "outputs"]) ?? ["hls"]);
 }
 function outputsPicker(m, redraw) {
   const cur = [].concat(m.outputs ?? defaultOutputs());
@@ -626,7 +695,7 @@ function outputsPicker(m, redraw) {
     cur.includes("icecast") ? h("button", { class: "small ghost", title: "Icecast settings for this market", onclick: () => icecastForMarket(m, redraw) }, "⚙") : null);
 }
 async function icecastForMarket(m, redraw) {
-  const d = { ...(dflt(["market_defaults", "icecast"]) || {}), ...(S.cfg.market_defaults?.icecast || {}) };
+  const d = { ...(dflt(["market_defaults", "icecast"]) || {}), ...(NC().market_defaults?.icecast || {}) };
   const o = clone(m.icecast || {});
   const f = (k, label, ph) => field(label, inp(o, [k], { ph: ph ?? (d[k] != null && d[k] !== "" ? String(d[k]).replace("{market}", m.id).replace("{name}", m.name || m.id) : "") }));
   const ok = await modal(`Icecast for ${m.name || m.id}`, h("div", {},
@@ -641,9 +710,9 @@ async function icecastForMarket(m, redraw) {
 }
 
 // ---- Audio: upload and manage the files for every category, per market or shared
-function marketList() { return (S.cfg.markets || []).map((m) => (typeof m === "string" ? { id: m } : m)); }
+function marketList() { return (NC().markets || []).map((m) => (typeof m === "string" ? { id: m } : m)); }
 function allCategories(m) {
-  return Object.keys({ ...(dflt(["market_defaults", "categories"]) || {}), ...(S.cfg.market_defaults?.categories || {}), ...(m?.categories || {}) });
+  return Object.keys({ ...(dflt(["market_defaults", "categories"]) || {}), ...(NC().market_defaults?.categories || {}), ...(m?.categories || {}) });
 }
 function catEntries(m, cat) {         // what this market plays for a category: its own pick, else the defaults
   const own = [].concat(m.categories?.[cat]?.path || []);
@@ -651,7 +720,7 @@ function catEntries(m, cat) {         // what this market plays for a category: 
   return own.length ? own.map(fill) : catSpec(m, cat);
 }
 function catTemplate(cat) {           // the default folder pattern, e.g. "{market}/liners"
-  const p = getPath(S.cfg, ["market_defaults", "categories", cat, "path"]) ?? dflt(["market_defaults", "categories", cat, "path"]);
+  const p = getPath(NC(), ["market_defaults", "categories", cat, "path"]) ?? dflt(["market_defaults", "categories", cat, "path"]);
   return [].concat(p || []).map(String);
 }
 VIEWS.audio = () => {
@@ -753,12 +822,12 @@ const player = new Audio();
 function mediaUrl(p) { return "/media/" + p.split("/").map(encodeURIComponent).join("/"); }
 function fmtSize(b) { return b > 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`; }
 function catSpec(m, cat) {          // the folder(s) a category falls back to for this market, {market} filled in
-  const p = getPath(S.cfg, ["market_defaults", "categories", cat, "path"]) ?? dflt(["market_defaults", "categories", cat, "path"]);
+  const p = getPath(NC(), ["market_defaults", "categories", cat, "path"]) ?? dflt(["market_defaults", "categories", cat, "path"]);
   const fill = (x) => String(x).replace(/\{(\w+)\}/g, (all, k) => (k === "market" ? m.id : (typeof m[k] === "string" ? m[k] : all)));
   return [].concat(p || []).map(fill);
 }
 async function pickAudio(m, cat) {
-  const cats = Object.keys({ ...(dflt(["market_defaults", "categories"]) || {}), ...(S.cfg.market_defaults?.categories || {}), ...(m.categories || {}) });
+  const cats = Object.keys({ ...(dflt(["market_defaults", "categories"]) || {}), ...(NC().market_defaults?.categories || {}), ...(m.categories || {}) });
   let sel = [].concat(m.categories?.[cat]?.path || []);
   const fallback = catSpec(m, cat);
   let cwd = fallback.find((p) => !AUDIO_RX.test(p)) || "";
@@ -777,7 +846,7 @@ async function pickAudio(m, cat) {
       field("Category", h("select", { onchange: async (e) => { await apply(); cat = e.target.value; sel = [].concat(m.categories?.[cat]?.path || []); await go(catSpec(m, cat).find((p) => !AUDIO_RX.test(p)) || ""); drawHead(); } },
         cats.map((c) => h("option", { selected: c === cat }, c)))),
       h("p", { class: "sub", style: "flex:1;margin:0" }, sel.length
-        ? `${m.name || m.id} plays only the ${sel.length} item(s) on the right, in ${(m.categories?.[cat]?.mode || getPath(S.cfg, ["market_defaults", "categories", cat, "mode"]) || dflt(["market_defaults", "categories", cat, "mode"]) || "sequential")} order.`
+        ? `${m.name || m.id} plays only the ${sel.length} item(s) on the right, in ${(m.categories?.[cat]?.mode || getPath(NC(), ["market_defaults", "categories", cat, "mode"]) || dflt(["market_defaults", "categories", cat, "mode"]) || "sequential")} order.`
         : `Nothing picked: ${m.name || m.id} plays every audio file in ${fallback.join(", ") || "(no folder set)"}.`)));
   const drawRight = () => right.replaceChildren(
     h("div", { class: "row", style: "margin-bottom:6px" }, h("strong", {}, `Picked (${sel.length})`), h("span", { class: "right" }),
@@ -849,7 +918,7 @@ async function pickAudio(m, cat) {
 
 // ---- Market defaults
 VIEWS.defaults = () => {
-  const c = S.cfg; c.market_defaults = c.market_defaults || {}; const md = c.market_defaults;
+  const c = NC(); c.market_defaults = c.market_defaults || {}; const md = c.market_defaults;
   const P = (...p) => ["market_defaults", ...p];
   const num = (path, label, help, suffix = "") => field(label, inp(md, path, { type: "number", ph: dfltPh(P(...path), suffix) }), help);
   const cats = md.categories || clone(dflt(P("categories"))) || {};
@@ -900,7 +969,7 @@ VIEWS.defaults = () => {
 
 // ---- Input & cues
 VIEWS.inputs = () => {
-  const c = S.cfg; c.source = c.source || {}; const src = c.source;
+  const c = NC(); c.source = c.source || {}; const src = c.source;
   const type = src.type || "icecast";
   const lines = (path, label, help) => h("label", { class: "f wide" }, label,
     h("textarea", { rows: 3, value: [].concat(getPath(src, path) || []).join("\n"), oninput: (e) => { const v = e.target.value.split("\n").map((x) => x.trim()).filter(Boolean); setPath(src, path, v.length ? v : undefined); markDirty(); } }),
@@ -995,7 +1064,7 @@ VIEWS.inputs = () => {
         h("p", { class: "help", style: "margin-top:8px" }, "Text patterns are regular expressions (case-insensitive), matched against each line of the message; first match wins. Tokens like id=B dur=120 cat=weather in the message are read automatically."),
         h("h3", {}, "Last messages received"),
         h("table", {}, h("thead", {}, h("tr", {}, ["Time", "From", "Message", "Result", ""].map((x) => h("th", {}, x)))),
-          h("tbody", { id: "udprecent" }, ...udpRecentRows(S.status?.udp)))] : null),
+          h("tbody", { id: "udprecent" }, ...udpRecentRows(netStatus()?.udp)))] : null),
     h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Break end"),
       h("div", { class: "row" }, field("Does this feed send a rejoin?", sel(c.engine, ["expect_rejoin"], [["", `auto (looks like ${sends ? "yes" : "no"})`], ["true", "yes"], ["false", "no — use break lengths"]], { after: render }))),
       !sends ? h("div", { class: "note" }, "No rejoin: each break ends after its length — from the relay rule above, else the clock's break length (Clocks tab), else the default break length (Market defaults).") : null),
@@ -1021,8 +1090,9 @@ function lwAddr(ch) { ch = +ch; return ch >= 1 && ch <= 32767 ? `→ 239.192.${c
 VIEWS.output = () => {
   const c = S.cfg; c.hls = c.hls || {}; c.http = c.http || {}; c.cache = c.cache || {};
   const num = (o, root, k, label, help) => field(label, inp(o, [k], { type: "number", ph: dfltPh([root, k]) }), help);
-  c.market_defaults = c.market_defaults || {};
-  const md = c.market_defaults;
+  const nc = NC();
+  nc.market_defaults = nc.market_defaults || {};
+  const md = nc.market_defaults;
   const ice = md.icecast || (md.icecast = {});
   const iph = (k) => { const v = dflt(["market_defaults", "icecast", k]); return v == null || v === "" ? "" : `default ${v}`; };
   const outs = defaultOutputs();
@@ -1136,6 +1206,99 @@ function showIssuesInto(el, res) {
   el.replaceChildren(h("ul", {}, items));
 }
 
+// ---- Networks
+function drawNetPick() {
+  const p = $("#netpick");
+  const show = multi() && NET_TABS.includes(S.tab);
+  p.classList.toggle("hidden", !show);
+  if (!show) return;
+  const cur = NC().id;
+  p.replaceChildren(...S.cfg.networks.map((n) => h("option", { value: n.id, selected: n.id === cur }, netLabel(n))));
+}
+$("#netpick").onchange = (e) => { S.net = e.target.value; localStorage.setItem("mc.net", S.net); S.clock = null; render(); };
+
+function netSlug(name, taken) {
+  let base = String(name).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "network";
+  let id = base, i = 2;
+  while (taken.includes(id)) id = `${base}-${i++}`;
+  return id;
+}
+function feedSummary(n) {
+  const s = n.source || {};
+  if ((s.type || "icecast") === "livewire") return `Livewire${s.channel ? " ch " + s.channel : ""}${s.multicast ? " " + s.multicast : ""}`;
+  const u = [].concat(s.urls || s.url || []);
+  return u.length ? `Icecast ${mountPath(u[0])}${u.length > 1 ? ` +${u.length - 1} backup` : ""}` : h("span", { class: "warn" }, "no feed set");
+}
+VIEWS.networks = () => {
+  const root = h("div", {}, h("h1", {}, "Networks"),
+    h("p", { class: "sub" }, "Each network has its own feed, cue inputs, clocks, schedule, market defaults and markets. "
+      + "The web UI, users, HLS, the media folder and the cache are shared. Market ids must be unique across networks, because they name the streams. "
+      + "Adding or removing a network takes effect after a restart; everything else applies as usual."));
+  if (!multi()) {
+    root.append(h("div", { class: "panel" },
+      h("p", {}, "This installation runs one network: ", h("strong", {}, feedSummary(S.cfg)), `, ${(S.cfg.markets || []).length} markets.`),
+      h("button", { class: "primary", onclick: addNetwork }, "Add a second network")));
+    return root;
+  }
+  const rows = S.cfg.networks.map((n) => h("tr", {},
+    h("td", {}, inp(n, ["name"], { ph: n.id })),
+    h("td", { class: "mono" }, n.id),
+    h("td", { class: "small" }, feedSummary(n)),
+    h("td", { class: "small" }, (n.markets || []).map((m) => (typeof m === "string" ? m : m.id)).join(", ") || h("span", { class: "muted" }, "none yet")),
+    h("td", {}, h("div", { class: "row" },
+      h("button", { class: "small", onclick: () => { S.net = n.id; localStorage.setItem("mc.net", n.id); location.hash = "#inputs"; } }, "Edit"),
+      h("button", { class: "small danger", onclick: () => removeNetwork(n) }, "Remove")))));
+  root.append(h("div", { class: "panel" },
+    h("table", {}, h("thead", {}, h("tr", {}, ["Name", "ID", "Feed", "Markets", ""].map((x) => h("th", {}, x)))), h("tbody", {}, rows)),
+    h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "primary", onclick: addNetwork }, "Add network")),
+    h("p", { class: "help" }, "Pick the network to edit from the menu at the top of the Clocks, Schedule, Markets, Audio, Market defaults, Input & cues and Output tabs.")));
+  return root;
+};
+async function addNetwork() {
+  const first = !multi();
+  const curName = first ? "" : netLabel(NC());
+  const nowName = h("input", { value: S.cfg.name || "Network 1", style: "width:100%" });
+  const newName = h("input", { value: "", placeholder: "e.g. Talk network", style: "width:100%" });
+  const copy = h("input", { type: "checkbox", checked: true });
+  const ok = await modal(first ? "Add a second network" : "Add network", h("div", {},
+    first ? h("label", { class: "f wide" }, "Name for the network you have now", nowName,
+      h("span", { class: "help" }, "Its feed, cues, clocks and markets stay exactly as they are.")) : null,
+    h("label", { class: "f wide" }, "New network's name", newName),
+    h("label", { class: "chk" }, copy, `Start from a copy of ${first ? "the current network" : curName}'s clocks, schedule, market defaults and cue rules`),
+    h("p", { class: "help" }, "Then set its feed on Input & cues and add its markets on Markets. It starts after you save and restart.")),
+    [{ label: "Cancel", value: 0, cls: "ghost" }, { label: "Add", value: 1, cls: "primary" }]);
+  if (!ok) return;
+  const name = newName.value.trim();
+  if (!name) return toast("Give the new network a name.");
+  if (first) {                       // move everything network-specific into networks[0]
+    const c = S.cfg;
+    const net = { id: netSlug(nowName.value.trim() || "main", []), name: nowName.value.trim() || "Network 1" };
+    for (const k of Object.keys(c)) {
+      if (SHARED_KEYS.includes(k)) continue;
+      if (k !== "name") net[k] = c[k];
+      delete c[k];
+    }
+    c.networks = [net];
+    S.net = net.id;
+  }
+  const src = NC();
+  const n = { id: netSlug(name, S.cfg.networks.map((x) => x.id)), name, source: { type: "icecast", urls: [] }, markets: [] };
+  if (copy.checked) for (const k of ["clocks", "schedule", "market_defaults", "triggers"]) if (src[k] !== undefined) n[k] = clone(src[k]);
+  S.cfg.networks.push(n);
+  S.net = n.id; localStorage.setItem("mc.net", n.id);
+  markDirty();
+  toast(`Added ${name}. Set its feed here, add markets on Markets, then save.`, 6000);
+  location.hash = "#inputs"; render();
+}
+async function removeNetwork(n) {
+  if (S.cfg.networks.length < 2) return toast("This is the only network: there must be at least one.");
+  const ms = (n.markets || []).length;
+  if (!(await ask(`Remove ${netLabel(n)}?`, `Its feed, clocks and ${ms} market${ms === 1 ? "" : "s"} are removed from the config when you save, and their streams stop after the restart. Audio files are kept.`, "Remove", true))) return;
+  S.cfg.networks = S.cfg.networks.filter((x) => x !== n);
+  if (S.net === n.id) S.net = S.cfg.networks[0].id;
+  markDirty(); render();
+}
+
 // ------------------------------------------------------------------ shell
 function render() {
   const tab = (location.hash || "#status").slice(1);
@@ -1149,6 +1312,7 @@ function render() {
       : "Could not load the configuration."));
     return;
   }
+  drawNetPick();
   const y = window.scrollY;
   $("#view").replaceChildren(VIEWS[S.tab]());
   window.scrollTo(0, y);

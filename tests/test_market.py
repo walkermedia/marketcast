@@ -29,22 +29,23 @@ class FakeCache:
         pass
 
 
-def make_market(tmp_path, slot_duration=None, **mix):
-    for cat in ("liners", "legal_ids", "spots", "fill"):
+def make_market(tmp_path, slot_duration=None, rejoin=False, **mix):
+    cats = ("liners", "legal_ids", "spots", "fill") + (("rejoin",) if rejoin else ())
+    for cat in cats:
         d = tmp_path / cat
         d.mkdir(exist_ok=True)
         for i in range(2):
             (d / f"{cat}{i}.wav").write_bytes(b"x")
     cfg = {
         "id": "test", "timezone": "UTC",
-        "categories": {c: {"path": [str(tmp_path / c)]} for c in ("liners", "legal_ids", "spots", "fill")},
+        "categories": {c: {"path": [str(tmp_path / c)]} for c in cats},
         "clocks": {"std": {"breaks": [{"name": "A", "at": "15:00", "id": "A", "window_s": 600,
                                        "duration_s": slot_duration, "items": [{"category": "spots", "count": 2}]}]}},
         "schedule": {"default": "std"},
         "mix": {"duck_db": -20, "duck_ms": 10, "duck_lead_ms": 0, "fade_ms": 1, "fill_db": 0, **mix},
         "legal_id_failsafe": {"enabled": False},
     }
-    cache = FakeCache({"liners": 0.1, "legal_ids": 0.2, "spots": 0.3, "fill": 0.05}, secs=1.0)
+    cache = FakeCache({"liners": 0.1, "legal_ids": 0.2, "spots": 0.3, "fill": 0.05, "rejoin": 0.4}, secs=1.0)
     m = Market(cfg, cache)
     m.now = datetime(2026, 12, 11, 10, 14, 50, tzinfo=timezone.utc)
     return m
@@ -248,3 +249,46 @@ def test_engine_guesses_whether_feed_sends_rejoin():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# ---------------------------------------------------------------- rejoin cut
+def test_rejoin_cue_plays_rejoin_cut_then_network(tmp_path):
+    m = make_market(tmp_path, rejoin=True)
+    m.cue(Cue("break_start", break_id="A"))
+    run(m, 0.5)                                  # into spot 1
+    m.cue(Cue("break_end"))
+    x = run(m, 2.0)
+    assert abs(level_at(x, 0.3) - 0.4) < 1e-3   # rejoin cut in the clear (spot cut, network muted)
+    assert abs(level_at(x, 1.9) - 0.5) < 1e-2   # then the network returns
+    assert not m.in_break
+
+
+def test_timed_break_ends_with_rejoin_cut(tmp_path):
+    m = make_market(tmp_path, slot_duration=1.5, rejoin=True)
+    m.cue(Cue("break_start", break_id="A"))
+    x = run(m, 4.0)
+    assert abs(level_at(x, 1.0) - 0.3) < 1e-3   # spot
+    assert abs(level_at(x, 2.0) - 0.4) < 1e-3   # break length reached: rejoin cut
+    assert abs(level_at(x, 3.8) - 0.5) < 1e-2   # network back after the 1 s cut
+    events = [e["event"] for e in m.recent]
+    assert "BREAK_END_PENDING" in events and events[-1] == "BREAK_END"
+
+
+def test_finish_policy_plays_current_spot_then_rejoin_cut(tmp_path):
+    m = make_market(tmp_path, rejoin=True, break_end_policy="finish")
+    m.cue(Cue("break_start", break_id="A"))
+    run(m, 0.3)
+    m.cue(Cue("break_end"))
+    x = run(m, 3.0)
+    assert abs(level_at(x, 0.5) - 0.3) < 1e-3   # current spot finishes
+    assert abs(level_at(x, 1.2) - 0.4) < 1e-3   # then the rejoin cut (second spot dropped)
+    assert abs(level_at(x, 2.8) - 0.5) < 1e-2   # then network
+
+
+def test_no_rejoin_audio_means_straight_back(tmp_path):
+    m = make_market(tmp_path)                   # no rejoin category at all
+    m.cue(Cue("break_start", break_id="A"))
+    run(m, 0.5)
+    m.cue(Cue("break_end"))
+    x = run(m, 0.5)
+    assert not m.in_break and abs(level_at(x, 0.4) - 0.5) < 1e-2

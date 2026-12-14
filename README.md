@@ -24,6 +24,9 @@ and/or is pushed to a mount on an Icecast server.
                        └────────────────────────────────────────────────────────┘
 ```
 
+One installation can run **several networks** at once, each with its own feed,
+cues, clocks and markets (see [Several networks](#several-networks)).
+
 The network audio is decoded **once** and shared by every market. Per market,
 the only costs are a few numpy operations per 50 ms block and one AAC encoder.
 Measured mix cost for 45 markets is about 1.4% of one core, so the encoders
@@ -66,6 +69,13 @@ How a local break gets its content:
    plays.
 5. The break ends on `BREAK_END`, after `dur=` seconds, or after
    `max_break_s` (default 360 s) as a safety net.
+6. If the market has audio in its **rejoin** folder (`<market>/rejoin`, or
+   `_shared/rejoin` for every market), one cut plays as the last item of the
+   break, in the clear. The network comes back when it ends, so the network's
+   return is delayed by the cut's length. With the `finish` policy, the current
+   spot ends first and then the cut plays. If both folders are empty, the break
+   ends straight back to the network. Upload rejoin cuts on the **Audio** tab;
+   `mix.rejoin_db` sets their level.
 
 Safety nets:
 
@@ -219,6 +229,52 @@ covers the source, triggers, HLS, clocks, schedule, per‑market defaults and
 markets. Every value under `market_defaults` can be overridden per market. To
 manage 45 markets, either list them in short form or set `markets_dir:` and
 put one YAML file per market in that folder.
+
+### Several networks
+
+One installation can run more than one radio network. Each network has its
+own feed (Icecast or Livewire), cue inputs (metadata, GPIO, UDP), clocks,
+schedule, market defaults and markets. The web UI, user accounts, HLS, the
+media folder and the audio cache are shared.
+
+The easy way is the **Networks** tab → **Add a second network**. It names the
+network you have now and moves its settings into the first network unchanged.
+The new network can start from a copy of the current network's clocks,
+schedule, market defaults and cue rules. Then set its feed on **Input & cues**,
+add its markets on **Markets**, and save and restart. A menu at the top of the
+Clocks, Schedule, Markets, Audio, Market defaults, Input & cues and Output tabs
+picks the network you're editing. Status groups markets by network, with cue
+buttons for each network.
+
+In YAML:
+
+```yaml
+media_root: /media          # shared by every network: media_root, data_dir,
+http: {port: 8080}          # output_dir, http, hls, cache
+market_defaults:            # anything else at the top is a default every
+  timezone: America/Chicago #   network inherits (a network's own value wins)
+networks:
+  - id: channelq            # letters, digits, - and _
+    name: ChannelQ
+    source: {type: icecast, urls: ["https://example.com/channelq"]}
+    udp: {port: 5005, map: [...]}
+    clocks: {...}
+    markets: [wsmw-hd2, kabc-hd3]
+  - id: talk
+    name: Talk network
+    source: {type: livewire, channel: 4321}
+    udp: {port: 5006, map: [...]}   # each network needs its own UDP port
+    markets: [wsmw-hd4]
+```
+
+- **Market ids must be unique across all networks.** They name the streams
+  (`/hls/<market>/index.m3u8`) and the media folders, which stay the same.
+- A file without `networks:` is one network, exactly as before.
+- Adding or removing a network, or changing a network's feed, needs a restart.
+  Everything that applied live before still applies live, per network.
+- `POST /api/cue` takes `"network": "<id>"` to cue every market of one network.
+- With Livewire, all networks share the container's host networking, so each
+  network just names its own channel.
 
 ## Web UI
 
@@ -418,7 +474,7 @@ the audio stopped.
 | `GET /hls/<market>/index.m3u8` | the stream |
 | `GET /status` | (viewer) everything: source, buffer, cache, each market's mode / now playing / recent events / encoder |
 | `GET /health` | 200 or 503 with reasons (Docker healthcheck uses it) |
-| `POST /api/cue` | `{"action":"break_start","markets":["kabc"],"duration":60}`. Manual or external cues; `markets` omitted = all. Operator role. |
+| `POST /api/cue` | `{"action":"break_start","markets":["kabc"],"duration":60}`. Manual or external cues; `markets` omitted = all markets of every network, or add `"network":"<id>"` for one network's markets. Operator role. |
 | `GET /api/session` | who is signed in, their role, whether first-run setup is needed |
 | `POST /api/login` / `/api/logout` | `{"username","password"}` → session cookie / `{"everywhere": true}` |
 | `POST /api/setup` | `{"code","username","password"}`: first admin, only while there are no users |

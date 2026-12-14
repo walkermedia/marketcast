@@ -1,5 +1,7 @@
 # marketcast station config — one network feed, many localized markets.
 # Relative media paths are under media_root. "{market}" is replaced by each market's id.
+# More than one network? Put each network's settings under `networks:` (see README,
+# "Several networks"), or use the web UI: Networks -> Add a second network.
 
 media_root: /media        # env MEDIA_ROOT overrides
 data_dir: /data           # state + as-run logs        (env DATA_DIR)
@@ -151,6 +153,7 @@ market_defaults:
     promos:    { path: ["{market}/promos", "_shared/promos"], mode: shuffle }
     fill:      { path: ["{market}/fill", "_shared/fill"], mode: shuffle }   # plays when local spots run short
     fallback:  { path: ["{market}/fallback", "_shared/fallback"], mode: shuffle }  # plays if the network feed dies
+    rejoin:    { path: ["{market}/rejoin", "_shared/rejoin"], mode: shuffle }      # last item of every break (empty = none)
   traffic_dir: "{market}/traffic"      # optional daily logs YYYY-MM-DD.csv override clock rotations
   mix:
     duck_db: -12          # network level under liners / IDs

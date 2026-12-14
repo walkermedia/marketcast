@@ -128,3 +128,8 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .gate h1 { margin: 0; } .gate input { width: 100%; } .gate button { margin-top: 4px; }
 .gate .err { color: var(--bad); min-height: 1.4em; margin: 0; font-size: 13px; }
 .me { white-space: nowrap; }
+
+/* networks */
+.netpick { max-width: 200px; font-weight: 600; }
+.netsec h2 { margin: 8px 0 8px; font-size: 15px; }
+tr.grp td { background: var(--chip); padding-top: 8px; padding-bottom: 8px; }

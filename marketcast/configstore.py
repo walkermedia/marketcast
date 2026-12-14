@@ -32,7 +32,7 @@ _YAML11_AMBIGUOUS = re.compile(
     r"|on|On|ON|off|Off|OFF|null|Null|NULL|~|[-+]?(?:\d[\d_]*)?\.?\d+(?:[eE][-+]?\d+)?|0x[0-9a-fA-F]+|0o?[0-7]+)$")
 
 from .clock import Schedule, build_clocks
-from .config import build_config
+from .config import build_config, build_networks, network_user_configs
 
 RESTART_KEYS = {"source", "gpio", "hls", "http", "engine", "cache", "media_root", "data_dir",
                 "output_dir", "markets_dir"}
@@ -136,36 +136,74 @@ class ConfigStore:
         return os.access(self.path, os.W_OK) and os.access(self.base_dir, os.W_OK)
 
     def validate(self, user: dict, current: dict | None = None) -> dict:
+        """Check a whole user config. `cfg` in the result is the list of every network's full config."""
         errors: list[str] = []
         warnings: list[str] = []
-        cfg = None
+        cfgs = None
         try:
-            cfg = build_config(copy.deepcopy(user), self.base_dir, self.only)
-            cfg["_user_http"] = user.get("http") if isinstance(user.get("http"), dict) else {}
+            cfgs = build_networks(copy.deepcopy(user), self.base_dir, self.only)
         except Exception as e:  # noqa: BLE001
             errors.append(str(e))
-        if cfg:
-            errors += self._check_objects(cfg, warnings)
+        multi = isinstance(user, dict) and "networks" in user
+        if cfgs:
+            mounts: dict[tuple, str] = {}
+            ports: dict[int, str] = {}
+            for cfg in cfgs:
+                cfg["_user_http"] = user.get("http") if isinstance(user.get("http"), dict) else {}
+                name = cfg["_network"]["name"]
+                w: list[str] = []
+                e = self._check_objects(cfg, w, mounts)
+                pre = f"{name}: " if multi else ""
+                errors += [pre + x for x in e]
+                warnings += [pre + x for x in w]
+                u = cfg.get("udp") or {}
+                if isinstance(u, dict) and u.get("port"):
+                    port = int(u["port"])
+                    if port in ports:
+                        errors.append(f"{name}: UDP cue port {port} is already used by {ports[port]}: "
+                                      "each network needs its own port")
+                    ports[port] = name
+            errors = list(dict.fromkeys(errors))
+            warnings = list(dict.fromkeys(warnings))
         pu, pc = _prune(user), _prune(current or {})
         changed = sorted(k for k in set(pu) | set(pc) if pc.get(k) != pu.get(k))
-        restart = [k for k in changed if k in RESTART_KEYS]
-        if "udp" in changed:
-            # The rules apply live; only switching the listener on/off or moving it needs a restart.
-            def listener(c):
-                u = (c or {}).get("udp") or {}
-                return (u.get("port") or None, u.get("bind") or "0.0.0.0") if isinstance(u, dict) else (None, None)
-            if listener(user) != listener(current or {}):
-                restart.append("udp")
-        if current is not None and cfg is not None:
-            old_ids = {str(m["id"] if isinstance(m, dict) else m) for m in current.get("markets") or []}
-            new_ids = {str(m["id"] if isinstance(m, dict) else m) for m in user.get("markets") or []}
-            if old_ids != new_ids:
-                restart.append("markets (added/removed)")
+        restart = self._restart_needed(user, current) if current is not None and cfgs else \
+            [k for k in changed if k in RESTART_KEYS]
         return {"ok": not errors, "errors": errors, "warnings": warnings, "changed": changed,
-                "restart_needed": restart, "cfg": cfg}
+                "restart_needed": restart, "cfg": cfgs}
 
     @staticmethod
-    def _check_objects(cfg: dict, warnings: list[str]) -> list[str]:
+    def _restart_needed(user: dict, current: dict) -> list[str]:
+        """What in this change can't apply live, network by network."""
+        try:
+            new = {nid: (name, c) for nid, name, c in network_user_configs(user)}
+            old = {nid: (name, c) for nid, name, c in network_user_configs(current)}
+        except ValueError:
+            return ["networks"]
+        multi = "networks" in user or "networks" in current
+        if set(new) != set(old):
+            return ["networks (added/removed)"]
+        out: list[str] = []
+        for nid, (name, nu) in new.items():
+            oc = old[nid][1]
+            pu, pc = _prune(nu), _prune(oc)
+            keys = sorted(k for k in set(pu) | set(pc) if pc.get(k) != pu.get(k))
+            r = [k for k in keys if k in RESTART_KEYS]
+            if "udp" in keys:
+                # The rules apply live; only switching the listener on/off or moving it needs a restart.
+                def listener(c):
+                    u = (c or {}).get("udp") or {}
+                    return (u.get("port") or None, u.get("bind") or "0.0.0.0") if isinstance(u, dict) else (None, None)
+                if listener(nu) != listener(oc):
+                    r.append("udp")
+            ids = lambda c: {str(m["id"] if isinstance(m, dict) else m) for m in c.get("markets") or []}  # noqa: E731
+            if ids(nu) != ids(oc):
+                r.append("markets (added/removed)")
+            out += [f"{name}: {k}" if multi else k for k in r]
+        return list(dict.fromkeys(out))
+
+    @staticmethod
+    def _check_objects(cfg: dict, warnings: list[str], mounts: dict | None = None) -> list[str]:
         from .gpio import LwrpGpio
         from .source import PcmBuffer, make_source
         from .triggers import TriggerParser
@@ -204,7 +242,7 @@ class ConfigStore:
                     warnings.append("udp: listening, but no rules yet: messages are shown on Status but do nothing")
         from .engine import Engine
         sends_rejoin = Engine._feed_sends_rejoin(cfg)
-        mounts: dict[tuple, str] = {}
+        mounts = {} if mounts is None else mounts
         for m in cfg["markets"]:
             mid = m["id"]
             try:

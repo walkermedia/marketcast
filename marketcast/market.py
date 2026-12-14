@@ -148,6 +148,7 @@ class Market:
         # live state
         self.in_break = False
         self.rejoin_pending = False
+        self.pending_reason = None  # why the break is ending, while its last item plays
         self.break_player: ClipPlayer | None = None
         self.fill_player: ClipPlayer | None = None
         self.break_frames = 0
@@ -199,6 +200,7 @@ class Market:
             "spot": db_to_gain(mix.get("spot_db", 0)),
             "fill": db_to_gain(mix.get("fill_db", -6)),
             "fallback": db_to_gain(mix.get("fallback_db", 0)),
+            "rejoin": db_to_gain(mix.get("rejoin_db", 0)),
         }
         self.end_policy = mix.get("break_end_policy", "cut")
         self.toggle_holdoff_s = float(mix.get("toggle_holdoff_s", 60))
@@ -214,6 +216,7 @@ class Market:
         self.liner_category = mix.get("liner_category", "liners")
         self.id_category = mix.get("legal_id_category", "legal_ids")
         self.fill_category = mix.get("fill_category", "fill")
+        self.rejoin_category = mix.get("rejoin_category", "rejoin")
 
         self.fade_ms = mix.get("fade_ms", 60)
         prev = {k: getattr(self, k).value for k in ("net_ramp", "bus_ramp", "ov_ramp") if hasattr(self, k)}
@@ -370,21 +373,43 @@ class Market:
                            "items": [os.path.basename(p) for p, _ in items]}
         self._event("BREAK_START", "break", detail=json.dumps(self.break_info))
 
+    def _rejoin_cut(self) -> str | None:
+        """One cut from the rejoin category, or None if it has no audio (then no cut plays)."""
+        cat = self.categories.get(self.rejoin_category)
+        if not cat or not cat.files:
+            return None
+        items = cat.take(1)
+        return items[0] if items else None
+
     def end_break(self, reason: str) -> None:
         if not self.in_break or self.rejoin_pending:
             return
         bp = self.break_player
-        if self.end_policy == "finish" and reason != "max" and bp and not bp.done:
-            bp.truncate_after_current()
-            self.rejoin_pending = True
-            self._event("BREAK_END_PENDING", "break", detail=f"{reason}: finishing current item")
+        finish = self.end_policy == "finish" and reason != "max_break_s" and bp and not bp.done
+        cut = self._rejoin_cut()
+        if not finish and not cut:
+            self._rejoin(reason)
             return
-        self._rejoin(reason)
+        self.rejoin_pending = True
+        self.pending_reason = reason
+        if finish:
+            bp.truncate_after_current()  # let the current spot end
+            if cut:
+                bp.items.append((cut, "rejoin"))
+                self.cache.request(cut)
+        else:  # cut the break now and play the rejoin cut in the clear
+            self.break_player = ClipPlayer(self.cache, [(cut, "rejoin")], self.gains, self._player_event)
+            self.break_lead_left = 0
+        self.fill_player = None
+        what = ("finishing current item" if finish else "") + (" then " if finish and cut else "") + \
+            (f"rejoin cut {os.path.basename(cut)}" if cut else "")
+        self._event("BREAK_END_PENDING", "break", detail=f"{reason}: {what}")
 
     def _rejoin(self, reason: str) -> None:
         self.last_auto_end = self.local() if reason in ("duration", "max_break_s") else None
         self.in_break = False
         self.rejoin_pending = False
+        self.pending_reason = None
         self._event("BREAK_END", "break", detail=f"{reason} after {self.break_frames / SR:.1f}s")
 
     # ------------------------------------------------------------ audio
@@ -409,14 +434,16 @@ class Market:
         # Break timers.
         if self.in_break:
             self.break_frames += n
-            if self.break_frames >= self.max_break:
+            if self.break_frames >= self.max_break and not self.rejoin_pending:
                 self._event("BREAK_TIMEOUT", "break", detail="no break end received; forcing rejoin")
-                self._rejoin("max_break_s")
+                self.end_break("max_break_s")
             elif self.rejoin_pending and (self.break_player is None or self.break_player.done):
-                self._rejoin("finished")
+                self._rejoin(self.pending_reason or "finished")
+            elif self.rejoin_pending and self.break_frames >= self.max_break + 120 * SR:
+                self._rejoin("max_break_s")  # last resort: a stuck rejoin cut can't hold the break
             elif self.rejoin_after_spots and not self.rejoin_pending and self.break_player is not None \
                     and self.break_player.items and self.break_player.done:
-                self._rejoin("spots finished")
+                self.end_break("spots finished")
             elif self.break_deadline is not None and self.break_frames >= self.break_deadline:
                 self.end_break("duration")
 
