@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import heapq
 import itertools
+import collections
 import logging
 import socket
 import sys
@@ -23,7 +24,7 @@ from collections import deque
 import numpy as np
 
 from .audio import CH, FFMPEG, SR
-from .triggers import Cue, TriggerParser, parse_icy_metadata
+from .triggers import Cue, TriggerParser, cue_summary, decode_icy, parse_icy_metadata
 
 log = logging.getLogger(__name__)
 
@@ -170,6 +171,10 @@ class Source:
         self.last_cue: dict | None = None
         self.last_song: dict = {}
         self.last_song_at = 0.0
+        # Icecast inspector: every metadata change from the feed, and what it did.
+        self.meta_log: collections.deque = collections.deque(maxlen=300)
+        self.meta_blocks = 0          # metadata blocks received (changed or not) since start
+        self.stream_info: dict = {}   # icy-* headers of the current connection
         self._thread = threading.Thread(target=self._loop, daemon=True, name="source")
 
     def start(self) -> None:
@@ -273,6 +278,36 @@ class IcecastSource(Source):
             raise ConnectionError(f"HTTP status {status!r}")
         return sock, f, headers
 
+    def _on_metadata(self, block: bytes, first_meta: bool) -> Cue | None:
+        """One ICY metadata block: log it for the inspector; return the cue to fire, if any."""
+        text = decode_icy(block)
+        fields = parse_icy_metadata(block)
+        self.meta_blocks += 1
+        if fields and fields != self.last_fields:
+            self.last_fields = fields
+            log.debug("metadata: %s", fields)
+            cue = self.parser.parse(fields)
+            if not cue and fields != self.last_song:
+                self.last_song, self.last_song_at = fields, time.time()
+            entry = {"at": time.time(), "event": "metadata", "text": text, "fields": fields,
+                     "cue": cue_summary(cue), "fired": False}
+            self.meta_log.append(entry)
+            if cue and (not first_meta or self.cfg.get("fire_initial_cue")):
+                entry["fired"] = True
+                return cue
+            if cue:
+                log.info("ignoring cue already in progress at connect: %r", cue.raw)
+                entry["note"] = "already showing when marketcast connected: not fired"
+        elif fields and self.meta_log and self.meta_log[-1].get("event") == "metadata":
+            # Same metadata sent again: it doesn't cue again. Count it so the inspector
+            # can show a repeated cue that was ignored.
+            last = self.meta_log[-1]
+            last["repeats"] = last.get("repeats", 0) + 1
+            last["last_at"] = time.time()
+        elif not fields and text:
+            self.meta_log.append({"at": time.time(), "event": "unparsed", "text": text})
+        return None
+
     def _run_once(self, url: str) -> None:
         sock, f, headers = self._connect(url)
         metaint = int(headers.get("icy-metaint", "0") or 0)
@@ -283,6 +318,10 @@ class IcecastSource(Source):
         except ValueError:
             br = 0
         log.info("connected to %s (type=%s metaint=%d br=%s)", url, ctype or "?", metaint, br or "?")
+        self.stream_info = {"url": url, "connected_at": time.time(), "content_type": ctype, "metaint": metaint,
+                            **{k[4:]: v for k, v in headers.items() if k.startswith("icy-") and k != "icy-metaint"}}
+        self.meta_log.append({"at": time.time(), "event": "connected", "text": f"connected to {url}"})
+        self.last_fields = {}  # so the title showing at connect is logged (it isn't fired: see first_meta)
         if not metaint:
             log.warning("server sent no icy-metaint: metadata cues will not work on this stream")
         dec = subprocess.Popen(_decoder_cmd(fmt), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -308,17 +347,9 @@ class IcecastSource(Source):
                         block = f.read(mlen)
                         if len(block) < mlen:
                             raise EOFError("stream closed")
-                        fields = parse_icy_metadata(block)
-                        if fields and fields != self.last_fields:
-                            self.last_fields = fields
-                            log.debug("metadata: %s", fields)
-                            cue = self.parser.parse(fields)
-                            if not cue and fields != self.last_song:
-                                self.last_song, self.last_song_at = fields, time.time()
-                            if cue and (not first_meta or self.cfg.get("fire_initial_cue")):
-                                self._emit(self._position_of(base, bytes_in, br, reader), cue)
-                            elif cue:
-                                log.info("ignoring cue already in progress at connect: %r", cue.raw)
+                        cue = self._on_metadata(block, first_meta)
+                        if cue:
+                            self._emit(self._position_of(base, bytes_in, br, reader), cue)
                         first_meta = False
                 else:
                     data = f.read1(16384)

@@ -10,6 +10,8 @@ POST /api/setup                {"code", "username", "password"}: first admin (co
 POST /api/password             {"current", "new"}: change your own password
 GET  /api/users                (admin) list users
 POST /api/users                (admin) {"action": "add|update|remove|revoke", "username", "role", "password"}
+GET  /api/inspector?network=id the Icecast feed's metadata changes and what each one cued
+POST /api/triggers/test        {"rules": [...], "samples": [{"StreamTitle": "..."}, ...]} -> what each would cue
 POST /api/cue                  {"action": "liner|legal_id|break_start|break_end|break_toggle",
                                 "markets": ["kabc", ...] (optional, default all),
                                 "network": "channelq" (optional: every market of one network),
@@ -45,7 +47,7 @@ from .auth import ROLES, AuthError, UserStore, allowed
 from .config import DEFAULTS, http_port_env
 from .configstore import ConfigStore
 from .library import AUDIO_EXTS
-from .triggers import ACTIONS, Cue
+from .triggers import ACTIONS, Cue, TriggerParser, cue_summary
 
 log = logging.getLogger(__name__)
 
@@ -361,6 +363,11 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
                     "roles": list(ROLES),
                     "setup_required": bool(users and not users.has_users()),
                     "config_editable": bool(store and store.writable)})
+            if path == "/api/inspector":
+                if not self._need("viewer"):
+                    return None
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                return self._inspector((q.get("network") or [None])[0])
             if path == "/api/users":
                 if not self._need("admin"):
                     return None
@@ -409,6 +416,8 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
                 return self._media_delete(body) if self._need("editor") else None
             if path == "/api/cue":
                 return self._cue(body) if self._need("operator") else None
+            if path == "/api/triggers/test":
+                return self._triggers_test(body) if self._need("viewer") else None
             if path == "/api/restart":
                 if not self._need("editor"):
                     return None
@@ -502,6 +511,45 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
             target = markets or (f"network {network}" if network else "all markets")
             log.info("api cue %s -> %s by %s", action, target, self._by())
             return self._json(202, {"queued": action, "markets": markets or "all", "network": network})
+
+        # ------------------------------------------------------------ Icecast inspector
+        def _network_engine(self, network: str | None):
+            engines = getattr(engine, "engines", None)
+            if not engines:
+                return engine
+            return getattr(engine, "by_net", {}).get(network) or engines[0]
+
+        def _inspector(self, network: str | None):
+            e = self._network_engine(network)
+            src = getattr(e, "source", None)
+            cfg = getattr(e, "cfg", {}) or {}
+            return self._json(200, _redact({
+                "network": getattr(e, "network", "main"), "network_name": getattr(e, "network_name", "main"),
+                "type": (cfg.get("source") or {}).get("type") or "icecast",
+                "url": getattr(src, "current_url", None), "connected": getattr(src, "connected", False),
+                "last_error": getattr(src, "last_error", None),
+                "stream_info": getattr(src, "stream_info", {}),
+                "metadata_blocks": getattr(src, "meta_blocks", 0),
+                "rules": [{"match": r.get("match"), "action": r.get("action"), "field": r.get("field", "StreamTitle")}
+                          for r in cfg.get("triggers") or []],
+                "entries": list(getattr(src, "meta_log", []))[::-1],
+            }))
+
+        def _triggers_test(self, body: dict):
+            """Run trigger rules (e.g. unsaved edits) over sample metadata, without cueing anything."""
+            rules, samples = body.get("rules"), body.get("samples")
+            if not isinstance(rules, list) or not isinstance(samples, list) or len(samples) > 1000:
+                return self._json(400, {"error": "send {\"rules\": [...], \"samples\": [{...}, ...]} (at most 1000)"})
+            try:
+                parser = TriggerParser(rules)
+            except Exception as e:  # noqa: BLE001 - bad regex, unknown action...
+                return self._json(200, {"error": str(e), "results": []})
+            out = []
+            for s in samples:
+                fields = s if isinstance(s, dict) else {"StreamTitle": str(s)}
+                fields = {str(k): str(v) for k, v in fields.items()}
+                out.append(cue_summary(parser.parse(fields)))
+            return self._json(200, {"results": out})
 
         def _config(self, body: dict, save: bool):
             if not store:

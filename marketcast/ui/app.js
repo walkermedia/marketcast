@@ -13,6 +13,7 @@ const S = {
   timer: null,
   marketFilter: "",
   net: localStorage.getItem("mc.net") || null,   // network being edited (multi-network configs)
+  insp: { only: false, paused: false, data: null, draft: [] },   // Icecast inspector
 };
 // Settings every network shares; everything else belongs to a network.
 const SHARED_KEYS = ["media_root", "data_dir", "output_dir", "http", "hls", "cache"];
@@ -219,7 +220,7 @@ function markDirty() {
       for (const n of S.cfg.networks) {
         const o = old.find((x) => x.id === n.id);
         if (!o) { ch.push(`${netLabel(n)}: new network`); continue; }
-        const ks = Object.keys({ ...n, ...o }).filter((k) => !same(n[k], o[k]));
+        const ks = Object.keys({ ...n, ...o }).filter((k) => !same(prune({ v: n[k] }).v ?? null, prune({ v: o[k] }).v ?? null));
         if (ks.length) ch.push(`${netLabel(n)}: ${ks.join(", ")}`);
       }
       for (const o of old) if (!S.cfg.networks.find((n) => n.id === o.id)) ch.push(`${netLabel(o)}: removed`);
@@ -379,6 +380,7 @@ async function refreshStatus() {
   updateHealth();
   const ur = $("#udprecent");
   if (ur) ur.replaceChildren(...udpRecentRows(netStatus()?.udp));
+  if (S.tab === "inputs") refreshInspector();
   if (S.tab !== "status") return;
   const card = (k, v, d, cls = "") => h("div", { class: "card" }, h("div", { class: "k" }, k), h("div", { class: "v " + cls }, v), d ? h("div", { class: "d" }, d) : null);
   const nets = st.networks || [st];
@@ -1072,8 +1074,129 @@ VIEWS.inputs = () => {
       h("p", { class: "sub" }, "Regular expressions matched against the stream title; first match wins. Tokens like id=B dur=120 cat=weather are read automatically."),
       h("table", {}, h("thead", {}, h("tr", {}, ["Pattern", "Action", ""].map((x) => h("th", {}, x)))), ttb),
       usingDefaultTriggers ? h("button", { class: "small", style: "margin-top:10px", onclick: () => { c.triggers = trig; markDirty(); render(); } }, "Customize these")
-        : h("button", { class: "small", style: "margin-top:10px", onclick: () => { trig.push({ match: "^LINER", action: "liner" }); markDirty(); drawTrig(); } }, "+ Add pattern")) : null);
+        : h("button", { class: "small", style: "margin-top:10px", onclick: () => { trig.push({ match: "^LINER", action: "liner" }); markDirty(); drawTrig(); } }, "+ Add pattern")) : null,
+    type === "icecast" ? inspectorPanel() : null);
 };
+
+// ---- Icecast inspector: what the feed's metadata says, and what each change cued
+function draftTriggers() { const c = NC(); return c.triggers || dflt(["triggers"]) || []; }
+function cueLabel(cue, rules) {
+  if (!cue) return h("span", { class: "muted" }, "no cue");
+  const r = rules?.[cue.rule];
+  const extra = [cue.break_id && `id=${cue.break_id}`, cue.duration && `dur=${cue.duration}`, cue.category && `cat=${cue.category}`].filter(Boolean).join(" ");
+  return h("span", { title: r ? `pattern ${cue.rule + 1}: ${r.match}` : "" },
+    h("span", { class: `badge cue-${cue.action}` }, ACTION_LABEL[cue.action] || cue.action),
+    h("span", { class: "muted small" }, ` pattern ${cue.rule + 1}${extra ? " · " + extra : ""}`));
+}
+function inspectorPanel() {
+  const I = S.insp;
+  const tryIn = h("input", { placeholder: "Type a title to see what it would cue, e.g. LEGAL_ID", class: "mono", style: "flex:1; min-width:260px",
+    oninput: async (e) => {
+      const v = e.target.value; const out = $("#insp-try");
+      if (!v) return out.replaceChildren();
+      const r = await api("/api/triggers/test", { method: "POST", body: { rules: draftTriggers(), samples: [{ StreamTitle: v }] } });
+      out.replaceChildren(r.data?.error ? h("span", { class: "bad" }, r.data.error) : cueLabel(r.data?.results?.[0], draftTriggers()));
+    } });
+  const panel = h("div", { class: "panel" }, h("h2", { style: "margin-top:0" }, "Icecast inspector"),
+    h("p", { class: "sub" }, "Every metadata change the feed sends, newest first, and what it cued. Use it to see exactly what the network sends around a legal ID or a break, then make a pattern from it. "
+      + "\"Your patterns\" shows what the patterns above would do, including unsaved edits."),
+    h("div", { id: "insp-info", class: "small" }, "Loading…"),
+    h("div", { class: "row", style: "margin:10px 0" },
+      h("label", { class: "chk" }, h("input", { type: "checkbox", checked: I.only, onchange: (e) => { I.only = e.target.checked; drawInspector(); } }), "Only changes that cue something"),
+      h("label", { class: "chk" }, h("input", { type: "checkbox", checked: I.paused, onchange: (e) => { I.paused = e.target.checked; if (!I.paused) refreshInspector(); } }), "Pause"),
+      h("button", { class: "small", onclick: copyInspector }, "Copy as text")),
+    h("div", { class: "row", style: "margin-bottom:10px" }, tryIn, h("span", { id: "insp-try" })),
+    h("table", { class: "insp" }, h("thead", {}, h("tr", {}, ["Time", "Metadata", "What happened", "Your patterns", ""].map((x) => h("th", {}, x)))),
+      h("tbody", { id: "insp-body" }, h("tr", {}, h("td", { colspan: 5, class: "muted" }, "Loading…")))));
+  setTimeout(refreshInspector, 0);
+  return panel;
+}
+async function refreshInspector() {
+  const I = S.insp;
+  if (!$("#insp-body")) return;
+  const net = multi() ? NC().id : "main";
+  if (!I.paused || !I.data || I.net !== net) {   // paused: keep the titles, but still re-check them against edited patterns
+    const r = await api("/api/inspector" + (multi() ? `?network=${encodeURIComponent(net)}` : ""));
+    if (!r.ok) { $("#insp-info")?.replaceChildren(h("span", { class: "bad" }, `Couldn't load: ${r.data?.error || r.status}`)); return; }
+    I.data = r.data; I.net = net;
+  }
+  const r = { data: I.data };
+  const samples = r.data.entries.filter((e) => e.event === "metadata").map((e) => e.fields);
+  const t = samples.length ? await api("/api/triggers/test", { method: "POST", body: { rules: draftTriggers(), samples } }) : null;
+  I.draftError = t?.data?.error || null;
+  I.draft = t?.data?.results || [];
+  drawInspector();
+}
+function drawInspector() {
+  const I = S.insp, d = I.data, info = $("#insp-info"), body = $("#insp-body");
+  if (!d || !info || !body) return;
+  const si = d.stream_info || {};
+  const bits = [];
+  if (multi()) bits.push(h("strong", {}, d.network_name), " · ");
+  bits.push(h("span", { class: d.connected ? "ok" : "bad" }, d.connected ? "● connected" : "● not connected"), " ");
+  if (d.url) bits.push(h("span", { class: "mono" }, d.url), " ");
+  const meta = [si.name && `name "${si.name}"`, si.content_type, si.br && `${si.br} kbps`, si.genre && `genre "${si.genre}"`,
+    si.metaint ? `metadata every ${si.metaint} bytes` : null, `${d.metadata_blocks} metadata blocks received`].filter(Boolean);
+  bits.push(h("div", { class: "muted" }, meta.join(" · ")));
+  if (d.connected && !si.metaint) bits.push(h("div", { class: "note" }, "This stream sends no metadata (the server gave no icy-metaint), so metadata cues can't work on it. Use relays or UDP messages for cues."));
+  if (!d.connected && d.last_error) bits.push(h("div", { class: "note" }, d.last_error));
+  if (I.draftError) bits.push(h("div", { class: "note" }, h("strong", {}, "Your patterns have an error: "), I.draftError));
+  info.replaceChildren(...bits);
+  const rules = d.rules, draft = draftTriggers();
+  let k = 0;   // index into the draft results (one per metadata entry, same order)
+  const rows = [];
+  for (const e of d.entries) {
+    if (e.event !== "metadata") {
+      if (!I.only) rows.push(h("tr", { class: "insp-ev" }, h("td", { class: "small mono" }, new Date(e.at * 1000).toLocaleTimeString()),
+        h("td", { colspan: 4, class: "muted small" }, e.event === "connected" ? `— ${e.text} —` : `Unreadable metadata: ${e.text}`)));
+      continue;
+    }
+    const dr = I.draft[k++] ?? null;
+    if (I.only && !e.cue && !dr) continue;
+    const others = Object.entries(e.fields).filter(([f]) => f !== "StreamTitle");
+    const happened = e.cue ? [cueLabel(e.cue, rules), e.fired ? h("span", { class: "ok small" }, " fired") : h("div", { class: "warn small" }, e.note || "not fired")] : [cueLabel(null)];
+    if (e.repeats) happened.push(h("div", { class: "muted small", title: "The same metadata was sent again. It doesn't cue again until the metadata changes." },
+      `sent again ×${e.repeats}, last ${new Date(e.last_at * 1000).toLocaleTimeString()} (doesn't cue again)`));
+    const differs = JSON.stringify(dr) !== JSON.stringify(e.cue);
+    rows.push(h("tr", { class: e.cue ? "insp-cue" : "" },
+      h("td", { class: "small mono" }, new Date(e.at * 1000).toLocaleTimeString()),
+      h("td", { title: e.text }, h("div", { class: "mono" }, e.fields.StreamTitle ?? h("span", { class: "muted" }, "(no StreamTitle)")),
+        ...others.map(([f, v]) => h("div", { class: "mono small muted" }, `${f}: ${v}`))),
+      h("td", {}, ...happened),
+      h("td", { class: differs ? "insp-diff" : "" }, differs ? cueLabel(dr, draft) : h("span", { class: "muted small" }, "same")),
+      h("td", {}, can("editor") && e.fields.StreamTitle ? h("button", { class: "small", onclick: () => makeRuleFrom(e.fields.StreamTitle) }, "Make a pattern…") : "")));
+  }
+  body.replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 5, class: "muted" },
+    I.only ? "Nothing has cued yet." : d.connected ? "No metadata yet. Titles appear here as the network changes them." : "Waiting for the feed to connect."))]));
+}
+async function makeRuleFrom(title) {
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pat = h("input", { value: "^" + esc(title) + "$", class: "mono", style: "width:100%" });
+  const act = h("select", {}, ...Object.entries(ACTION_LABEL).map(([k, v]) => h("option", { value: k, selected: k === "legal_id" }, v)));
+  const res = h("div", { class: "small", style: "margin-top:6px" });
+  const test = async () => {
+    const r = await api("/api/triggers/test", { method: "POST", body: { rules: [{ match: pat.value, action: act.value }], samples: [{ StreamTitle: title }] } });
+    res.replaceChildren(r.data?.error ? h("span", { class: "bad" }, r.data.error) : r.data?.results?.[0] ? h("span", { class: "ok" }, "Matches this title.") : h("span", { class: "bad" }, "Doesn't match this title."));
+  };
+  pat.oninput = test; test();
+  const ok = await modal("Make a pattern from this title", h("div", {},
+    h("p", { class: "mono small" }, title),
+    h("label", { class: "f wide" }, "Pattern (regular expression; ^ start, $ end, \\d+ any number, .* anything)", pat), res,
+    h("label", { class: "f" }, "Action", act),
+    h("p", { class: "help" }, "It's added to the end of the patterns, and the first matching pattern wins. Check \"Your patterns\" in the inspector, then Save.")),
+    [{ label: "Cancel", value: 0, cls: "ghost" }, { label: "Add pattern", value: 1, cls: "primary" }]);
+  if (!ok) return;
+  const c = NC();
+  if (!c.triggers) c.triggers = clone(dflt(["triggers"]) || []);
+  c.triggers.push({ match: pat.value, action: act.value });
+  markDirty(); render();
+  toast("Pattern added. Save to use it on air.");
+}
+function copyInspector() {
+  const d = S.insp.data; if (!d) return;
+  const lines = d.entries.map((e) => `${new Date(e.at * 1000).toLocaleTimeString()}\t${e.event === "metadata" ? e.text : "-- " + e.text}\t${e.cue ? e.cue.action + (e.fired ? "" : " (not fired)") : ""}${e.repeats ? `\tx${e.repeats + 1}` : ""}`);
+  navigator.clipboard.writeText(lines.join("\n")).then(() => toast("Copied."), () => toast("Couldn't copy: the browser refused."));
+}
 function udpRecentRows(u) {
   if (!u) return [h("tr", {}, h("td", { colspan: 5, class: "muted" }, "Not listening yet: save and restart to start listening."))];
   if (u.error) return [h("tr", {}, h("td", { colspan: 5, class: "bad" }, u.error))];

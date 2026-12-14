@@ -133,3 +133,13 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .netpick { max-width: 200px; font-weight: 600; }
 .netsec h2 { margin: 8px 0 8px; font-size: 15px; }
 tr.grp td { background: var(--chip); padding-top: 8px; padding-bottom: 8px; }
+
+/* Icecast inspector */
+table.insp td { vertical-align: top; }
+table.insp tr.insp-cue td { background: rgba(80, 160, 255, .07); }
+table.insp tr.insp-ev td { padding-top: 4px; padding-bottom: 4px; }
+table.insp td.insp-diff { background: rgba(255, 190, 60, .10); }
+.badge.cue-legal_id { background: #5b3fa0; color: #fff; }
+.badge.cue-liner { background: #2b6a8a; color: #fff; }
+.badge.cue-break_start, .badge.cue-break_toggle { background: #8a4b2b; color: #fff; }
+.badge.cue-break_end { background: #2b7a4b; color: #fff; }

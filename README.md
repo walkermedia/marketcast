@@ -180,6 +180,16 @@ StreamTitle='LINER cat=weather';      -> plays from category liners_weather if t
 - If ChannelQ already sends something different, change the regexes under
   `triggers:` in the config. Nothing else in the code depends on the cue
   wording.
+- To see what the network actually sends, use the **Icecast inspector** (Input
+  & cues tab, under the metadata patterns). It lists every metadata change from
+  the feed, newest first, with all its ICY fields and what it cued: which
+  pattern matched and whether it fired. It also shows when the same metadata
+  was sent again, which doesn't cue again. A "Your patterns" column shows what
+  the patterns would do with your unsaved edits. "Make a pattern…" on any row
+  turns that title into a pattern (edit it, pick the action, then Save; it
+  applies live). You can also type a title to see what it would cue. The
+  inspector keeps the last 300 changes per network, in memory, and starts empty
+  after a restart.
 - A cue fires when the title **changes**. The network should go back to normal
   song metadata between two identical cues, or add a sequence token
   (`LINER seq=812`).
@@ -474,6 +484,8 @@ the audio stopped.
 | `GET /hls/<market>/index.m3u8` | the stream |
 | `GET /status` | (viewer) everything: source, buffer, cache, each market's mode / now playing / recent events / encoder |
 | `GET /health` | 200 or 503 with reasons (Docker healthcheck uses it) |
+| `GET /api/inspector?network=<id>` | The Icecast feed's recent metadata changes, what each one cued, the ICY stream headers and the patterns in effect. Viewer role. |
+| `POST /api/triggers/test` | `{"rules":[{"match":"TOH ID","action":"legal_id"}],"samples":[{"StreamTitle":"..."}]}`: what each sample would cue, without cueing anything. Viewer role. |
 | `POST /api/cue` | `{"action":"break_start","markets":["kabc"],"duration":60}`. Manual or external cues; `markets` omitted = all markets of every network, or add `"network":"<id>"` for one network's markets. Operator role. |
 | `GET /api/session` | who is signed in, their role, whether first-run setup is needed |
 | `POST /api/login` / `/api/logout` | `{"username","password"}` → session cookie / `{"everywhere": true}` |
