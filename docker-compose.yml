@@ -4,7 +4,8 @@
 #   MARKETCAST_MEDIA   media folder   (default /srv/marketcast/media)
 #   MARKETCAST_DATA    data folder    (default /srv/marketcast/data)
 #   MARKETCAST_PORT    web/HLS port   (default 8080)
-# The container runs as uid 10001: those folders must be writable by it.
+# Docker creates missing folders; on start the container takes ownership of them for
+# uid 10001 and then drops root. (Set `user: "10001"` to skip that and manage owners yourself.)
 #
 # One container runs every market by default (the network feed is decoded once and
 # shared). To spread 45 markets over cores/hosts, run several copies with MARKETS=
@@ -13,6 +14,10 @@ services:
   marketcast:
     build: .
     image: marketcast:latest
+    # Built from this repo on the Docker host; never pulled from a registry (there is no
+    # marketcast image on Docker Hub). Also makes every (re)deploy rebuild from the
+    # current code, so Portainer's "Pull and redeploy" picks up updates.
+    pull_policy: build
     restart: unless-stopped
     ports: ["${MARKETCAST_PORT:-8080}:8080"]
     # Livewire/AES67 input is multicast: the container must sit on the Livewire VLAN.

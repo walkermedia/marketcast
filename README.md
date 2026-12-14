@@ -327,15 +327,18 @@ The repository is private, so Portainer needs a GitHub token to read it.
    access tokens → Fine-grained tokens. Give it access to
    `walkermedia/marketcast` only, with **Contents: Read-only**, and set an
    expiry.
-2. **Create the folders on the Docker host** (SSH), writable by the container's
-   user (uid 10001):
-   ```bash
-   sudo mkdir -p /srv/marketcast/{config,media,data}
-   sudo chown -R 10001:10001 /srv/marketcast
-   ```
-   Put the audio in `/srv/marketcast/media` (`<market>/liners`,
-   `<market>/legal_ids`, `<market>/spots` …; see Media layout), or upload it
-   later from the web UI.
+2. **Folders on the Docker host:** nothing to prepare. Docker creates
+   `/srv/marketcast/{config,media,data}` on first deploy. On every start the
+   container takes ownership of them for its own user (uid 10001), then drops
+   root before doing anything else. Audio goes in `/srv/marketcast/media`
+   (`<market>/liners`, `<market>/legal_ids`, `<market>/spots` …; see Media
+   layout), or upload it from the web UI. Files copied in later are picked up
+   as they are; if the media folder itself is replaced, the next start takes
+   ownership again.
+   - **SELinux hosts** (RHEL, Rocky, Alma): if the log says it couldn't change
+     owners, run `sudo chcon -Rt container_file_t /srv/marketcast` on the host once.
+   - **Network shares** (NFS/SMB) mounted as media may refuse the change of
+     owner: give uid 10001 read access (write access for uploads) on the share.
 3. **Add the stack in Portainer.** Go to Stacks → Add stack and name it `marketcast`.
    Choose **Repository** and fill in:
    - Repository URL: `https://github.com/walkermedia/marketcast`

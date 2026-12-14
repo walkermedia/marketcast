@@ -12,9 +12,11 @@ COPY tools ./tools
 # Starter config, copied to /config/station.yaml on first start if none is there.
 COPY config/station.yaml ./station.example.yaml
 
-RUN useradd -r -u 10001 marketcast && mkdir -p /media /data /hls /config \
- && chown -R marketcast /data /hls
-USER marketcast
+RUN groupadd -r -g 10001 marketcast && useradd -r -u 10001 -g 10001 marketcast && mkdir -p /media /data /hls /config \
+ && chown -R marketcast:marketcast /media /data /hls /config
+# The container starts as root only long enough to take ownership of the mounted
+# folders (so host folders need no preparation), then runs as uid 10001
+# (MARKETCAST_UID). Set `user: "10001"` in compose to skip that step entirely.
 
 # The port the web/HLS server listens on inside the container. It overrides http.port in
 # station.yaml, so a change in the web UI can't break the port mapping or the health check.

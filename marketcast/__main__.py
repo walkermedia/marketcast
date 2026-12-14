@@ -11,6 +11,7 @@ import sys
 from .api import start_http
 from .config import load_config
 from .engine import Engine
+from .privs import drop_root
 
 
 EXAMPLE_CONFIG = os.environ.get("EXAMPLE_CONFIG", "/app/station.example.yaml")
@@ -92,6 +93,9 @@ def users_main(argv: list[str]) -> int:
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+                        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    drop_root()   # in the container: fix folder ownership, then stop being root
     if argv[:1] == ["users"]:
         return users_main(argv[1:])
     ap = argparse.ArgumentParser(prog="marketcast", description="Multi-market radio automation splitter")
@@ -101,10 +105,12 @@ def main(argv=None) -> int:
     ap.add_argument("--check", action="store_true", help="validate config and media, then exit")
     args = ap.parse_args(argv)
 
-    logging.basicConfig(level=args.log_level.upper(),
-                        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    logging.getLogger().setLevel(args.log_level.upper())
     only = [m.strip() for m in args.markets.split(",")] if args.markets else None
     seed_config(args.config)
+    if not os.path.exists(args.config):
+        logging.getLogger("marketcast").error("can't start without %s (see the error above)", args.config)
+        return 2
     cfg = load_config(args.config, only)
     engine = Engine(cfg)
 
