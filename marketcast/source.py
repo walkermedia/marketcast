@@ -373,6 +373,10 @@ class FfmpegSource(Source):
             proc.wait()
 
 
+_NETWORK_HINT = ("In Docker the container must share the server's network: set MARKETCAST_NETWORK_MODE=host "
+                 "on the stack (and MARKETCAST_HTTP_PORT to the web port), then redeploy.")
+
+
 def livewire_address(channel: int) -> str:
     """Livewire channel number -> standard-stream multicast group (239.192.hi.lo)."""
     channel = int(channel)
@@ -422,8 +426,18 @@ class RtpSource(Source):
             sock.bind((iface if iface != "0.0.0.0" else "", port))  # Windows can't bind to a group
         if multicast:
             mreq = socket.inet_aton(group) + socket.inet_aton(iface)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-        sock.settimeout(float(self.cfg.get("timeout_s", 3)))
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            except OSError as e:
+                sock.close()
+                where = f"the interface {iface}" if iface != "0.0.0.0" else "the default interface"
+                raise ConnectionError(
+                    f"can't join Livewire group {group} on {where} ({e.strerror or e}). "
+                    + (f"{iface} must be an IP address of this server on the Livewire network. "
+                       if iface != "0.0.0.0" else "Set Host NIC IP to this server's address on the Livewire network. ")
+                    + _NETWORK_HINT) from None
+        timeout = float(self.cfg.get("timeout_s", 3))
+        sock.settimeout(timeout)
         log.info("listening for %s RTP on %s:%d (interface %s)", enc, group, port, iface)
 
         self.packets = self.lost = self.late = 0
@@ -434,7 +448,17 @@ class RtpSource(Source):
         buf = bytearray(9000)
         try:
             while not self.stop.is_set():
-                n = sock.recv_into(buf)
+                try:
+                    n = sock.recv_into(buf)
+                except socket.timeout:
+                    if not self.packets:
+                        raise TimeoutError(
+                            f"joined {group}:{port} via {iface if iface != '0.0.0.0' else 'the default interface'}, "
+                            f"but no audio arrived in {timeout:g} s. Check: the channel number is the source's "
+                            "Livewire channel; that source is on and streaming; Host NIC IP is this server's "
+                            "address on the Livewire network; the switch has an IGMP querier. "
+                            + _NETWORK_HINT) from None
+                    raise TimeoutError(f"Livewire audio on {group}:{port} stopped: no packets for {timeout:g} s") from None
                 if n < 12 or (buf[0] >> 6) != 2:
                     continue
                 cc = buf[0] & 0x0F

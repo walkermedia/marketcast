@@ -5,6 +5,11 @@
 #   MARKETCAST_DATA    data folder    (default /srv/marketcast/data)
 #   MARKETCAST_PORT    web/HLS port   (default 8080)
 #   MARKETCAST_UDP_PORT UDP cue port  (default 5005; only used if UDP cues are on in the UI)
+#   MARKETCAST_NETWORK_MODE  bridge (default) or host. Livewire/AES67 audio is multicast
+#                      on the plant LAN and never reaches a bridge-networked container:
+#                      use host for a Livewire source. In host mode there is no port
+#                      mapping, so also set MARKETCAST_HTTP_PORT to the web port (e.g. 8095).
+#   MARKETCAST_HTTP_PORT port marketcast listens on inside the container (default 8080)
 # Docker creates missing folders; on start the container takes ownership of them for
 # uid 10001 and then drops root. (Set `user: "10001"` to skip that and manage owners yourself.)
 #
@@ -20,20 +25,18 @@ services:
     # current code, so Portainer's "Pull and redeploy" picks up updates.
     pull_policy: build
     restart: unless-stopped
+    # host = share the server's network (needed for Livewire multicast). Docker then
+    # ignores `ports:` below and marketcast listens directly on MARKETCAST_HTTP_PORT.
+    network_mode: ${MARKETCAST_NETWORK_MODE:-bridge}
     ports:
-      - "${MARKETCAST_PORT:-8080}:8080"
+      - "${MARKETCAST_PORT:-8080}:${MARKETCAST_HTTP_PORT:-8080}"
       - "${MARKETCAST_UDP_PORT:-5005}:5005/udp"   # UDP cue messages (e.g. Audiocaster); keep 5005 in the UI
-    # Livewire/AES67 input is multicast: the container must sit on the Livewire VLAN.
-    # Easiest is host networking (then drop `ports:`), or a macvlan network on that NIC.
-    # network_mode: host
-    # With host networking there is no port mapping: marketcast listens directly on
-    # MARKETCAST_HTTP_PORT (default 8080). Set it below to use another port.
     environment:
       CONFIG: /config/station.yaml
       # SOURCE_URL: http://channelq-origin:8000/channelq,http://channelq-backup:8000/channelq
       API_TOKEN: ${API_TOKEN:-}        # optional automation key for scripts; people sign in with accounts
       # MARKETS: kabc,wxyz,kdal
-      # MARKETCAST_HTTP_PORT: "8095"   # only with network_mode: host; otherwise leave it and use MARKETCAST_PORT
+      MARKETCAST_HTTP_PORT: ${MARKETCAST_HTTP_PORT:-8080}
     volumes:
       - ${MARKETCAST_CONFIG:-./config}:/config          # read-write so the web UI can save (backups in config/.backups)
       - ${MARKETCAST_MEDIA:-/srv/marketcast/media}:/media   # liners, IDs, spots, traffic logs (rsync/SMB drop; read-write so the UI can upload; add :ro to forbid)

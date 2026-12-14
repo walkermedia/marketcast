@@ -298,7 +298,7 @@ const VIEWS = {};
 // ---- Status
 VIEWS.status = () => {
   const root = h("div", {}, h("h1", {}, "Status"), h("p", { class: "sub" }, "Live view of the network feed and every market. Refreshes every 2 seconds."),
-    h("div", { id: "stcards", class: "cards" }), h("div", { class: "panel" }, h("div", { class: "row" },
+    h("div", { id: "stcards", class: "cards" }), h("div", { id: "feederr" }), h("div", { class: "panel" }, h("div", { class: "row" },
       h("strong", {}, "All markets:"), can("operator") ? cueButtons(null) : h("span", { class: "muted small" }, "(manual cues need the operator role)"),
       can("editor") ? h("button", { class: "small danger right", onclick: restartEngine }, "Restart engine") : null), ), h("div", { class: "panel", id: "sttable" }, "Loading…"));
   refreshStatus();
@@ -353,6 +353,8 @@ async function refreshStatus() {
   cards.push(card("Last cue", src.last_cue ? src.last_cue.action : "—", src.last_cue ? `${src.last_cue.raw} · ${new Date(src.last_cue.at * 1000).toLocaleTimeString()}` : ""));
   cards.push(card("Engine", `${st.markets} markets`, `mix load ${st.mix_load_pct}% · up ${fmtUp(st.uptime_s)}`));
   $("#stcards")?.replaceChildren(...cards);
+  const fe = $("#feederr");
+  if (fe) fe.replaceChildren(...(!src.connected && src.last_error ? [h("div", { class: "note" }, h("strong", {}, "Network feed: "), src.last_error)] : []));
   const rows = st.market_status.map((m) => {
     const mode = m.overlay ? "overlay" : m.mode;
     const nb = m.next_breaks?.[0];
@@ -860,7 +862,7 @@ VIEWS.inputs = () => {
           if (e.target.checked) c.udp = { port: 5005, map: umap.length ? umap : [{ match: "^BREAK", action: "break_start" }], ...(c.udp || {}) };
           else delete c.udp;
           markDirty(); render(); } }), "Listen for UDP cue messages")),
-        udpOn ? [field("UDP port", inp(c.udp, ["port"], { type: "number", ph: "5005" }), "in Docker: keep 5005; publish it with MARKETCAST_UDP_PORT"),
+        udpOn ? [field("UDP port", inp(c.udp, ["port"], { type: "number", ph: "5005" }), "Docker bridge: keep 5005 (the host port is MARKETCAST_UDP_PORT). Host networking: the server's own port"),
           field("Only accept from", h("input", { value: allowStr, placeholder: "any sender", oninput: (ev) => {
             const v = ev.target.value.split(/[\s,]+/).filter(Boolean); if (v.length) c.udp.allow = v; else delete c.udp.allow; markDirty(); } }), "IPs or networks, comma-separated"),
           field("Debounce (ms)", inp(c.udp, ["debounce_ms"], { type: "number", ph: "250" }))] : null),

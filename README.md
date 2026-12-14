@@ -369,8 +369,21 @@ the container marketcast always listens on 8080, whatever the web UI or
 `network_mode: host` there is no mapping: set `MARKETCAST_HTTP_PORT` in the
 compose file instead.)
 
-For Livewire input, uncomment `network_mode: host` in `docker-compose.yml` (and
-remove `ports:`) so the container can receive multicast on the Livewire VLAN.
+**Livewire input** is multicast on the plant LAN. Multicast never reaches a
+container on Docker's default bridge network, so a Livewire source needs host
+networking. Set these on the stack and redeploy:
+
+| Variable | Value |
+|---|---|
+| `MARKETCAST_NETWORK_MODE` | `host` |
+| `MARKETCAST_HTTP_PORT` | the web port to browse to, e.g. `8095` (with host networking there is no port mapping, so `MARKETCAST_PORT` no longer applies) |
+
+The server needs a network interface on the Livewire VLAN. In the UI, under
+**Input & cues**, set **Host NIC IP** to that interface's address. With host
+networking, the UDP cue port in the UI is the server's real port: pick one nothing
+else uses. When the feed is down, the Status page says why: the group can't be
+joined, no audio arrives (wrong channel, wrong interface, no IGMP querier), or
+the audio stopped.
 
 ## HTTP API
 
