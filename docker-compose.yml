@@ -1,3 +1,11 @@
+# Paths and port can be set with environment variables (Portainer: stack
+# "Environment variables"; command line: a .env file next to this file):
+#   MARKETCAST_CONFIG  config folder  (default ./config; use an absolute path in Portainer)
+#   MARKETCAST_MEDIA   media folder   (default /srv/marketcast/media)
+#   MARKETCAST_DATA    data folder    (default /srv/marketcast/data)
+#   MARKETCAST_PORT    web/HLS port   (default 8080)
+# The container runs as uid 10001: those folders must be writable by it.
+#
 # One container runs every market by default (the network feed is decoded once and
 # shared). To spread 45 markets over cores/hosts, run several copies with MARKETS=
 # set to a subset each and a different host port, as in the commented example.
@@ -6,19 +14,19 @@ services:
     build: .
     image: marketcast:latest
     restart: unless-stopped
-    ports: ["8080:8080"]
+    ports: ["${MARKETCAST_PORT:-8080}:8080"]
     # Livewire/AES67 input is multicast: the container must sit on the Livewire VLAN.
     # Easiest is host networking (then drop `ports:`), or a macvlan network on that NIC.
     # network_mode: host
     environment:
       CONFIG: /config/station.yaml
       # SOURCE_URL: http://channelq-origin:8000/channelq,http://channelq-backup:8000/channelq
-      # API_TOKEN: change-me   # optional automation key for scripts; people sign in with accounts
+      API_TOKEN: ${API_TOKEN:-}        # optional automation key for scripts; people sign in with accounts
       # MARKETS: kabc,wxyz,kdal
     volumes:
-      - ./config:/config                    # read-write so the web UI can save (backups in config/.backups)
-      - /srv/marketcast/media:/media        # liners, IDs, spots, traffic logs (rsync/SMB drop; read-write so the UI can upload; add :ro to forbid)
-      - /srv/marketcast/data:/data          # rotation state + as-run logs (keep!)
+      - ${MARKETCAST_CONFIG:-./config}:/config          # read-write so the web UI can save (backups in config/.backups)
+      - ${MARKETCAST_MEDIA:-/srv/marketcast/media}:/media   # liners, IDs, spots, traffic logs (rsync/SMB drop; read-write so the UI can upload; add :ro to forbid)
+      - ${MARKETCAST_DATA:-/srv/marketcast/data}:/data      # rotation state + as-run logs (keep!)
       - type: tmpfs                         # HLS segments are short-lived: keep them in RAM
         target: /hls
         tmpfs: { size: 268435456 }

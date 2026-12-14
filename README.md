@@ -319,6 +319,50 @@ different subset each. Each container pulls the network feed once. HLS
 segments go to a tmpfs. At scale, put nginx in front of `/hls` (or serve the
 `/hls` volume directly) instead of the built‑in server.
 
+### Deploy with Portainer
+
+The repository is private, so Portainer needs a GitHub token to read it.
+
+1. **Make a token on GitHub.** Go to Settings → Developer settings → Personal
+   access tokens → Fine-grained tokens. Give it access to
+   `walkermedia/marketcast` only, with **Contents: Read-only**, and set an
+   expiry.
+2. **Create the folders on the Docker host** (SSH), writable by the container's
+   user (uid 10001):
+   ```bash
+   sudo mkdir -p /srv/marketcast/{config,media,data}
+   sudo chown -R 10001:10001 /srv/marketcast
+   ```
+   Put the audio in `/srv/marketcast/media` (`<market>/liners`,
+   `<market>/legal_ids`, `<market>/spots` …; see Media layout), or upload it
+   later from the web UI.
+3. **Add the stack in Portainer.** Go to Stacks → Add stack and name it `marketcast`.
+   Choose **Repository** and fill in:
+   - Repository URL: `https://github.com/walkermedia/marketcast`
+   - Repository reference: `refs/heads/main`
+   - Compose path: `docker-compose.yml`
+   - Authentication: on. Username = your GitHub username, Personal Access
+     Token = the token from step 1.
+   - Environment variables:
+     `MARKETCAST_CONFIG=/srv/marketcast/config` (required: otherwise the config
+     would live inside Portainer's copy of the repo and be lost on redeploy),
+     plus `MARKETCAST_PORT` if 8080 is taken.
+
+   Deploy. Portainer clones the repo and builds the image on the host, which
+   takes a minute or two the first time.
+4. **First sign-in.** On the first start the container copies the example
+   config into `/srv/marketcast/config/station.yaml` and prints a setup code.
+   Find the code in Portainer under Containers → marketcast → Logs (search
+   "setup code"). Open `http://<host>:8080/`, enter the code, create your
+   admin account, then set up the source, markets and outputs in the UI.
+5. **Updating.** Push to `main`, then in Portainer open the stack and choose
+   **Pull and redeploy**. Tick re-pull/rebuild if offered. Your config,
+   accounts and media live in `/srv/marketcast` and are kept. Portainer can also
+   redeploy on every push automatically (GitOps updates → polling).
+
+For Livewire input, uncomment `network_mode: host` in `docker-compose.yml` (and
+remove `ports:`) so the container can receive multicast on the Livewire VLAN.
+
 ## HTTP API
 
 | | |

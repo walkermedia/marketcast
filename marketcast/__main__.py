@@ -13,6 +13,25 @@ from .config import load_config
 from .engine import Engine
 
 
+EXAMPLE_CONFIG = os.environ.get("EXAMPLE_CONFIG", "/app/station.example.yaml")
+
+
+def seed_config(path: str) -> None:
+    """First start with an empty config folder: copy in the example so the web UI comes up."""
+    if os.path.exists(path) or not os.path.exists(EXAMPLE_CONFIG):
+        return
+    log = logging.getLogger("marketcast")
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(EXAMPLE_CONFIG, "rb") as src, open(path + ".tmp", "wb") as dst:
+            dst.write(src.read())
+        os.replace(path + ".tmp", path)
+        log.warning("No config found: created %s from the example. Set it up in the web UI.", path)
+    except OSError as e:
+        log.error("No config at %s and couldn't create one (%s). Is the config folder writable by uid %s?",
+                  path, e, os.getuid() if hasattr(os, "getuid") else "?")
+
+
 def users_main(argv: list[str]) -> int:
     import getpass
 
@@ -85,6 +104,7 @@ def main(argv=None) -> int:
     logging.basicConfig(level=args.log_level.upper(),
                         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     only = [m.strip() for m in args.markets.split(",")] if args.markets else None
+    seed_config(args.config)
     cfg = load_config(args.config, only)
     engine = Engine(cfg)
 
