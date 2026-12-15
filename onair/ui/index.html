@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>onair</title>
+<link rel="stylesheet" href="/ui/app.css">
+<script src="/ui/theme.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand" id="brand">onair</div>
+  <nav id="tabs">
+    <a href="#onair" data-role="viewer">On Air</a>
+    <a href="#log" data-role="viewer">Log</a>
+    <a href="#library" data-role="viewer">Library</a>
+    <a href="#scheduler" data-role="editor">Scheduler</a>
+    <a href="#reports" data-role="viewer">Reports</a>
+    <a href="#settings" data-role="editor">Settings</a>
+    <a href="#users" data-role="admin">Users</a>
+  </nav>
+  <div id="health" class="health" title="Playout"><span class="dot"></span><span class="txt">…</span></div>
+  <button id="listen" class="ghost small" title="Listen to the program output in this browser">Listen</button>
+  <button id="theme" class="ghost small themebtn" title="Theme"></button>
+  <button id="me" class="ghost small me hidden"></button>
+</header>
+<main id="view"></main>
+<audio id="monitor" preload="none"></audio>
+<div id="gate" class="gate hidden"></div>
+<div id="modal" class="modal hidden"><div class="box" id="modalbox"></div></div>
+<div id="toast" class="toast hidden"></div>
+<script src="/ui/app.js"></script>
+</body>
+</html>

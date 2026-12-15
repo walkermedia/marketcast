@@ -1,0 +1,38 @@
+# onair: music automation with Livewire output. A separate Portainer stack from marketcast:
+# Stacks → Add stack → Repository, same repo, "Compose path" = docker-compose.onair.yml.
+#
+# Environment variables (Portainer: the stack's "Environment variables"):
+#   ONAIR_MUSIC   music library on the host      (default /srv/onair/music; read-only)
+#   ONAIR_LOGS    GSelector log drop folder      (default /srv/onair/logs)
+#   ONAIR_DATA    database, accounts, play history (default /srv/onair/data; back it up)
+#   ONAIR_HTTP_PORT  web UI port on the server   (default 8090; must not clash with marketcast)
+#   TZ            station time zone              (default America/New_York; also settable in the UI)
+#   API_TOKEN     optional key for scripts (Authorization: Bearer ...)
+#
+# Livewire is multicast on the plant network, so this stack uses host networking: the
+# container sends from the server's own interfaces. Pick the Livewire NIC's address in
+# the web UI (Settings → Livewire output → This server's Livewire IP) if the server has
+# more than one network. There is no port mapping in host mode; the UI is on
+# http://<server>:ONAIR_HTTP_PORT/.
+services:
+  onair:
+    build:
+      context: .
+      dockerfile: Dockerfile.onair
+    image: onair:latest
+    pull_policy: build          # built from this repo on the Docker host; never pulled
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      ONAIR_HTTP_PORT: ${ONAIR_HTTP_PORT:-8090}
+      TZ: ${TZ:-America/New_York}
+      API_TOKEN: ${API_TOKEN:-}
+    volumes:
+      - ${ONAIR_MUSIC:-/srv/onair/music}:/music:ro
+      - ${ONAIR_LOGS:-/srv/onair/logs}:/logs
+      - ${ONAIR_DATA:-/srv/onair/data}:/data
+    # Steady audio timing: a little CPU headroom and no memory pressure.
+    deploy:
+      resources:
+        limits: { cpus: "2", memory: 2g }
+    stop_grace_period: 10s

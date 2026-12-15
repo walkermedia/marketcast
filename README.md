@@ -24,6 +24,11 @@ and/or is pushed to a mount on an Icecast server.
                        └────────────────────────────────────────────────────────┘
 ```
 
+This repository also holds **onair**, a separate container for music automation. It plays
+a music library from disk to a Livewire channel, from GSelector logs or its own category
+scheduler. See [onair/README.md](onair/README.md); it deploys as its own stack from
+`docker-compose.onair.yml`.
+
 One installation can run **several networks** at once, each with its own feed,
 cues, clocks and markets (see [Several networks](#several-networks)).
 
