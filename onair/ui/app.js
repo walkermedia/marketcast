@@ -519,7 +519,7 @@ VIEWS.library = () => {
     h("div", { class: "panel flush" }, h("table", {}, h("thead", {}, h("tr", {}, [ed ? "" : null, "Title", "Artist", "Category", "ID", "Length", "Intro", "Segue"].filter((x) => x !== null).map((x) => h("th", { class: ["Length", "Intro", "Segue"].includes(x) ? "num" : "" }, x)))), tb), h("div", { style: "padding:8px 14px" }, pager)));
 };
 
-const MK = [["cue_in", "Cue in", "#3c8c3c"], ["intro", "Intro (vocal starts)", "#3d6fb5"], ["segue", "Segue (next starts)", "#c07a12"], ["cue_out", "Cue out", "#b3261e"]];
+const MK = [["cue_in", "Cue in", "#34c759"], ["intro", "Intro (vocal starts)", "#007aff"], ["segue", "Segue (next starts)", "#ff9500"], ["cue_out", "Cue out", "#ff3b30"]];
 async function songEditor(id) {
   const r = await api(`/api/song?id=${id}`);
   if (!r.ok) return toast(r.data?.error || "not found");
@@ -534,14 +534,14 @@ async function songEditor(id) {
     const c = cv.getContext("2d"), W = cv.width, H = cv.height;
     c.clearRect(0, 0, W, H);
     const env = s.envelope || [], n = env.length;
-    const ink = getComputedStyle(document.body).getPropertyValue("--muted");
+    const ink = getComputedStyle(document.body).getPropertyValue("--faint");
     c.fillStyle = ink;
     for (let x = 0; x < W; x++) {
       const k = Math.floor(x / W * n); const db = (env[k] ?? 0) - 90;
       const a = Math.max(0, (db + 60) / 60) * (H / 2 - 4);
       c.fillRect(x, H / 2 - a, 1, a * 2);
     }
-    c.fillStyle = "rgba(0,0,0,.25)";
+    c.fillStyle = "rgba(128,128,128,.22)";
     c.fillRect(0, 0, m.cue_in / dur * W, H); c.fillRect(m.cue_out / dur * W, 0, W, H);
     for (const [k, , col] of MK) { const x = m[k] / dur * W; c.fillStyle = col; c.fillRect(x - 2, 0, 4, H); }
     const px = audio.currentTime / dur * W; c.fillStyle = getComputedStyle(document.body).getPropertyValue("--ink"); c.fillRect(px - 1, 0, 2, H);
@@ -567,7 +567,7 @@ async function songEditor(id) {
   const enabled = h("input", { type: "checkbox", checked: !!s.enabled, disabled: !ed });
   const markerRow = h("div", { class: "row", style: "margin-top:8px" }, MK.map(([k, label, col]) => {
     nums[k] = h("input", { class: "num", disabled: !ed, onchange: () => { const v = parseFloat(nums[k].value); if (!isNaN(v)) { m[k] = Math.max(0, Math.min(dur, v)); draw(); } } });
-    return h("label", { class: "f", style: "min-width:150px" }, h("span", { style: `border-left:3px solid ${col};padding-left:5px;color:var(--ink)` }, label),
+    return h("label", { class: "f", style: "min-width:150px" }, h("span", { class: "mkl", style: `--c:${col}` }, label),
       h("div", { class: "row", style: "gap:4px" }, nums[k], ed ? h("button", { class: "small", title: "Set to the playhead", onclick: () => { m[k] = Math.round(audio.currentTime * 10) / 10; draw(); } }, "Set to playhead") : null));
   }));
   const body = h("div", {},
@@ -605,7 +605,7 @@ async function songEditor(id) {
 }
 
 // ================================================================== SCHEDULER
-const PALETTE = ["#5b7fae", "#6f9a6a", "#c0954f", "#a16a8f", "#5f9aa3", "#9a7b54", "#7d7fbf", "#b5716b", "#5c8f80", "#8f8f4f"];
+const PALETTE = ["#007aff", "#34c759", "#ff9500", "#af52de", "#5ac8fa", "#ff2d55", "#5856d6", "#a2845e", "#30b0c7", "#ffcc00"];
 VIEWS.scheduler = () => {
   const wrap = h("div", {}, h("h1", {}, "Scheduler"),
     h("p", { class: "sub" }, "Used for any day without a GSelector log, and for \"Schedule from categories\" on the Log tab. Categories hold songs and their separation rules; a clock is an hour's running order; the week grid says which clock plays when."));
