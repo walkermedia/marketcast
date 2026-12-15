@@ -14,6 +14,14 @@ Modes: auto (continuous) or manual (each song plays out, and the next waits for
 Play). Next skips: whatever is playing fades fast and the next item starts. Timing:
 soft items are honoured at the next segue once their time has passed (skipping what
 was waiting before them), hard items cut in at their time with a fade.
+
+Hour format (settings "hours"): music runs from a set start (e.g. :06:00, after news)
+to a set end (e.g. :59:50, before the legal ID) and the rest of the hour is silent.
+The first song of the hour starts on the start mark to the sample. Each song is
+time-scaled (faster or slower, same pitch, within `max_stretch_pct`) so the hour's
+remaining songs end exactly on the end mark; the rate is worked out afresh as each
+song starts, so live edits and skips are absorbed. Whatever is still playing at the
+end mark fades out.
 """
 from __future__ import annotations
 
@@ -27,6 +35,9 @@ import numpy as np
 
 from marketcast.audio import decode_file
 
+from .logs import parse_mmss
+from .stretch import Stretcher
+
 log = logging.getLogger("onair.player")
 
 SR = 48000
@@ -36,7 +47,7 @@ AHEAD = int(0.15 * SR)           # FIFO depth the mixer keeps
 
 class Voice:
     __slots__ = ("item", "song", "data", "pos", "end", "segue", "gain", "fade", "fade_to", "fade_step",
-                 "cut_at", "cut_frames", "triggered", "play_id", "started", "ended_by", "start_frame")
+                 "cut_at", "cut_frames", "triggered", "play_id", "started", "ended_by", "start_frame", "rate", "st")
 
     def __init__(self, item: dict, song: dict, data: np.ndarray, gain: float, started: float):
         self.item, self.song, self.data = item, song, data
@@ -55,6 +66,26 @@ class Voice:
         self.started = started
         self.ended_by = None
         self.start_frame = self.pos
+        self.rate, self.st = 1.0, None
+
+    def set_rate(self, rate: float) -> None:
+        """Play faster (>1) or slower (<1) at the same pitch, from here on."""
+        self.rate = rate
+        self.st = Stretcher(self.data, self.pos, rate) if rate != 1.0 else None
+
+    def out_frames(self, to: int) -> int:
+        """Output frames until the input reaches `to`."""
+        d = to - self.pos
+        return d if self.st is None else int(np.ceil(d / self.rate))
+
+    def read(self, k: int) -> np.ndarray:
+        if self.st is None:
+            seg = self.data[self.pos:self.pos + k].astype(np.float32) * (1.0 / 32768.0)
+            self.pos += k
+            return seg
+        seg = self.st.read(k)
+        self.pos = int(round(self.st.pos))
+        return seg
 
     def fade_out(self, seconds: float, why: str | None = None):
         frames = max(1, int(seconds * SR))
@@ -196,19 +227,19 @@ class Player:
                 step = n - done
                 for v in self.voices:
                     if v is self.main and not v.triggered and v.segue > v.pos:
-                        step = min(step, v.segue - v.pos)
+                        step = min(step, v.out_frames(v.segue))
                     if v.cut_at is not None and v.cut_at > v.pos:
-                        step = min(step, v.cut_at - v.pos)
-                    step = min(step, max(1, v.end - v.pos))
+                        step = min(step, v.out_frames(v.cut_at))
+                    step = min(step, max(1, v.out_frames(v.end)))
                 if self.running:                       # split the block exactly at a hard time
                     hard = self._next_hard(self.now())
                     if hard is not None and 0 < hard * SR < step:
                         step = int(np.ceil(hard * SR))
                 step = max(1, step)
                 for v in list(self.voices):
-                    k = min(step, v.end - v.pos)
+                    k = min(step, v.out_frames(v.end))
                     if k > 0:
-                        seg = v.data[v.pos:v.pos + k].astype(np.float32) * (1.0 / 32768.0)
+                        seg = v.read(k)
                         if v.fade_step:
                             g = np.maximum(v.fade - v.fade_step * np.arange(1, k + 1, dtype=np.float32), v.fade_to)
                             v.fade = float(g[-1])
@@ -218,7 +249,6 @@ class Player:
                         else:
                             seg *= v.gain * v.fade
                         out[done:done + k] += seg
-                        v.pos += k
                     if v.cut_at is not None and v.pos >= v.cut_at:
                         v.cut_at = None
                         v.fade_out(v.cut_frames / SR)
@@ -235,6 +265,8 @@ class Player:
             what, kw = self.requests.popleft()
             self._handle(what, kw, now)
         if not self.running:
+            return
+        if self._hour_hole(now):
             return
         if self._hard_due(now):
             return
@@ -306,9 +338,122 @@ class Player:
                              for r in rows)
 
     def _next_hard(self, now: float) -> float | None:
-        """Seconds until the next hard-timed item, if any."""
+        """Seconds until the next hard-timed item or hour mark, if any."""
         self._refresh_timed(now)
-        return min((t[0] - now for t in self._timed if t[2] == "hard" and t[0] > now), default=None)
+        nxt = min((t[0] - now for t in self._timed if t[2] == "hard" and t[0] > now), default=None)
+        w = self._window(now)
+        if w:
+            for mark in (w[0], w[1], w[0] + 3600):
+                if mark > now and (nxt is None or mark - now < nxt):
+                    nxt = mark - now
+        return nxt
+
+    # ------------------------------------------------------------ hour format
+    def _hours(self) -> dict | None:
+        h = self.settings().get("hours") or {}
+        return h if h.get("on") else None
+
+    def _window(self, now: float, h: dict | None = None) -> tuple[float, float] | None:
+        """(music starts, music ends) for the clock hour holding `now`, when the hour format is on."""
+        h = h or self._hours()
+        if not h:
+            return None
+        import datetime as dt
+        t = dt.datetime.fromtimestamp(now, self.logs.tz).replace(minute=0, second=0, microsecond=0)
+        top = t.timestamp()
+        return top + parse_mmss(h.get("start") or "0:00"), top + parse_mmss(h.get("end") or "60:00")
+
+    def _hour_hole(self, now: float) -> bool:
+        """In the gap between the music end mark and the next start mark: fade out, keep quiet."""
+        w = self._window(now)
+        if not w or w[0] - 0.5 / SR <= now < w[1] - 0.5 / SR:
+            if self.idle_reason == "hour":
+                self.idle_reason = None
+            return False
+        if self.idle_reason != "hour":
+            self.idle_reason = "hour"
+            fade = float((self._hours() or {}).get("fade_s", 0.5))
+            for v in self.voices:
+                v.triggered = True
+                v.fade_out(fade, "hour-end")
+            self.event(f"Hour end mark {_clock(now, self.logs.tz)}: quiet until the next start mark")
+        nxt_mark = w[0] if now < w[0] else w[0] + 3600
+        if 0 < nxt_mark - now < 90 and now >= self._next_hard_check:
+            self._next_hard_check = now + 1.0           # have the next hour's first song decoded before its mark
+            self._refresh_timed(now)
+            soft = [t for t in self._timed if t[2] == "soft" and t[0] <= nxt_mark + 0.5
+                    and self._order_after({"day": t[3], "pos": t[4]}, self.pointer)]
+            nxt = self.logs.get(max(soft)[1]) if soft else (
+                self.logs.next_pending(self.pointer, self.pointer["day"], lookahead_days=1, ensure=False)
+                if self.pointer else self._first_today(self.logs.today(nxt_mark)))
+            if nxt and nxt.get("song_id"):
+                self._want_song(nxt["song_id"])
+        return True
+
+    def _hour_rate(self, it: dict, song: dict, now: float) -> float:
+        """How fast this song should play so the hour's songs end on the end mark. If even the most
+        scaling can't make it, the hour is fixed first: a song that fits is added at the end of the
+        hour, or a song is dropped."""
+        h = self._hours()
+        w = self._window(now, h) if h else None
+        if not w or not w[0] - 1 <= now < w[1]:
+            return 1.0
+        end, left = w[1], w[1] - now
+        if left <= 1:
+            return 1.0
+        m = float(h.get("max_stretch_pct", 4.0)) / 100
+        rest, nxt = [], it                       # the songs still to come this hour
+        for _ in range(80):
+            nxt = self.logs.next_pending(nxt, nxt["day"], lookahead_days=1, ensure=False)
+            if not nxt:
+                break
+            se = self.logs.sched_epoch(nxt)
+            if se is not None and se >= end - 1:
+                break
+            if nxt["type"] == "song" and nxt.get("song_id"):
+                s2 = self.library.get(nxt["song_id"])
+                if s2 and not s2.get("missing") and s2.get("duration"):
+                    rest.append((nxt, s2))
+
+        def need(seq):
+            return sum(_play_len(x, last=(i == len(seq) - 1)) for i, x in enumerate(seq))
+
+        def off(n):                              # how far from playing at normal speed, as a log ratio
+            return abs(np.log(n / left)) if n > 0 else 99.0
+
+        for _ in range(4):
+            seq = [song] + [x[1] for x in rest]
+            n = need(seq)
+            if abs(n - left) > 600:              # way off (joined mid-hour, or a log for another format): leave it
+                break
+            if n < left * (1 - m) - 0.5:         # short even at the slowest: add a song that fits
+                from .scheduler import Scheduler
+                cat = (rest[-1][1] if rest else song).get("category") or it.get("category")
+                after = rest[-1][0] if rest else it
+                pick = Scheduler(self.db, self.logs).pick(cat, now + n, fit=left - n + _overlap(seq[-1])) if cat else None
+                if not pick or off(need(seq + [pick])) >= off(n):
+                    break
+                new = self.logs.insert({"type": "song", "song_id": pick["id"], "title": pick["title"],
+                                        "artist": pick["artist"], "category": cat, "ext_id": pick.get("ext_id"),
+                                        "sched": after.get("sched"), "data": {"fill": True}}, after_id=after["id"])
+                rest.append((new, self.library.get(pick["id"])))
+                self.event(f"Hour running {left - n:.0f} s short: added {pick['artist']} - {pick['title']} to fill it")
+            elif n > left * (1 + m) + 0.5 and rest:  # long even at the fastest: drop the song that fits best
+                k = min(range(len(rest)), key=lambda i: off(need(seq[:i + 1] + seq[i + 2:])))
+                if off(need(seq[:k + 1] + seq[k + 2:])) >= off(n):
+                    break
+                drop = rest.pop(k)
+                self.logs.set_state(drop[0]["id"], "skipped")
+                self.event(f"Hour running {n - left:.0f} s long: dropped {drop[1]['artist']} - {drop[1]['title']}")
+            else:
+                break
+        n = need([song] + [x[1] for x in rest])
+        r = n / left
+        rc = min(1 + m, max(1 - m, r))
+        if abs(rc - r) > 1e-9:
+            self.event(f"This hour's music is {abs(n - left * rc):.0f} s {'long' if r > rc else 'short'} even at "
+                       f"{(rc - 1) * 100:+.1f}%", "warn")
+        return 1.0 if abs(rc - 1) < 0.0005 else rc
 
     def _hard_due(self, now: float) -> bool:
         self._refresh_timed(now)
@@ -373,6 +518,16 @@ class Player:
                 self._retry_at = now + 2.0
                 return
             self.idle_reason = None
+            w = self._window(now)
+            se = self.logs.sched_epoch(nxt) if w else None
+            if w and se is not None and w[0] <= now < w[1] - 0.5 and se >= w[1] - 1 and not force:
+                if self.idle_reason != "hour-short" and w[1] - now > 3:   # this hour's songs ran out: wait for the mark
+                    self.event(f"This hour's songs ran out {w[1] - now:.0f} s before the end mark", "warn")
+                self.idle_reason = "hour-short"
+                if self.main is not None:
+                    self.main.triggered = True
+                self._retry_at = now + 0.5
+                return
             r = self._start_item(nxt, now)
             if r != "continue":
                 return
@@ -432,6 +587,9 @@ class Player:
         s = self.settings()
         gain = 10 ** ((song.get("gain_db") or 0) / 20) if s.get("level_songs", True) else 1.0
         v = Voice(it, song, data, gain, now)        # now = when it reaches air (output buffer included)
+        rate = self._hour_rate(it, song, now)
+        if rate != 1.0:
+            v.set_rate(rate)
         prev = self.main
         if prev is not None and prev in self.voices:
             prev.triggered = True
@@ -456,7 +614,7 @@ class Player:
         why = v.ended_by or ("complete" if v.pos >= v.end else "segue")
         self.logs.set_state(v.item["id"], "played")
         if v.play_id:
-            secs = (v.pos - v.start_frame) / SR
+            secs = (v.pos - v.start_frame) / SR / v.rate
             self.db.x("UPDATE plays SET ended = ?, seconds = ?, ended_by = ? WHERE id = ?",
                       (v.started + secs, round(secs, 1), why, v.play_id))
         if v is self.main and not v.triggered:
@@ -544,21 +702,21 @@ class Player:
                 pos = m.pos / SR
                 on = {"item_id": m.item["id"], "song_id": m.song["id"], "title": m.song["title"],
                       "artist": m.song["artist"], "album": m.song.get("album"), "category": m.song.get("category"),
-                      "year": m.song.get("year"), "elapsed": round(pos - (m.start_frame / SR), 1),
-                      "length": round((m.end - m.start_frame) / SR, 1),
-                      "segue_in": round(max(0.0, (m.segue - m.pos) / SR), 1),
-                      "remaining": round(max(0.0, (m.end - m.pos) / SR), 1),
-                      "intro_left": round(max(0.0, (m.song.get("intro") or 0) - pos), 1),
-                      "intro_at": round(max(0.0, (m.song.get("intro") or 0) - m.start_frame / SR), 1)
+                      "year": m.song.get("year"), "elapsed": round((pos - (m.start_frame / SR)) / m.rate, 1), "rate": round(m.rate, 4),
+                      "length": round((m.end - m.start_frame) / SR / m.rate, 1),
+                      "segue_in": round(max(0.0, (m.segue - m.pos) / SR / m.rate), 1),
+                      "remaining": round(max(0.0, (m.end - m.pos) / SR / m.rate), 1),
+                      "intro_left": round(max(0.0, (m.song.get("intro") or 0) - pos) / m.rate, 1),
+                      "intro_at": round(max(0.0, (m.song.get("intro") or 0) - m.start_frame / SR) / m.rate, 1)
                       if m.song.get("intro") else None,
-                      "segue_at": round((m.segue - m.start_frame) / SR, 1),
+                      "segue_at": round((m.segue - m.start_frame) / SR / m.rate, 1),
                       "started": m.started, "fading": bool(m.fade_step)}
             st = {"running": self.running, "waiting": self.waiting, "stop_after": self.stop_after,
                   "mode": self.settings().get("mode", "auto"), "stopped_reason": self.stopped_reason,
                   "idle": self.idle_reason, "on_air": on, "voices": len(self.voices),
                   "underruns": self.underruns, "pointer": self.pointer["id"] if self.pointer else None,
                   "events": list(self.events)[:30], "now": now, "log_version": self.logs.version}
-            seg = 0.0 if not m or m.triggered else max(0.0, (m.segue - m.pos) / SR)
+            seg = 0.0 if not m or m.triggered else max(0.0, (m.segue - m.pos) / SR / m.rate)
             st["next_at"] = now + seg
             return st
 
@@ -569,6 +727,9 @@ class Player:
         day = ptr["day"] if ptr else self.logs.today()
         items = self.logs.upcoming(ptr, day, n) if ptr else self.logs.upcoming(None, day, n)
         t = st["next_at"]
+        h = self._hours()
+        if h:
+            return self._hour_etas(items, t, h)
         for it in items:
             sched = self.logs.sched_epoch(it)
             if it["timing"] == "hard" and sched and sched > t:
@@ -577,6 +738,46 @@ class Player:
             it["offset"] = (t - sched) if sched else None
             t += it["play_s"]
         return items
+
+    def _hour_etas(self, items: list[dict], t: float, h: dict) -> list[dict]:
+        """Start times with the hour format: each hour's songs scaled to fill its music window."""
+        m = float(h.get("max_stretch_pct", 4.0)) / 100
+        groups, cur, wcur = [], [], None
+        for it in items:                           # group by the hour each item belongs to
+            se = self.logs.sched_epoch(it)
+            w = self._window(se, h) if se is not None else (wcur or self._window(t, h))
+            if wcur is not None and w != wcur:
+                groups.append((wcur, cur))
+                cur = []
+            wcur = w
+            cur.append(it)
+        if cur:
+            groups.append((wcur, cur))
+        for w, grp in groups:
+            t = max(t, w[0])                       # each hour's music starts on its start mark
+            need = sum(x["play_s"] for x in grp if x["type"] == "song")
+            left = w[1] - t
+            r = min(1 + m, max(1 - m, need / left)) if need > 0 and left > 1 else 1.0
+            for x in grp:
+                sched = self.logs.sched_epoch(x)
+                x["eta"] = t
+                x["offset"] = (t - sched) if sched else None
+                x["rate"] = round(r, 4)
+                t += x["play_s"] / r
+            t = min(t, w[1])                       # and stops at its end mark
+        return items
+
+
+def _overlap(song: dict) -> float:
+    """How much of a song's end plays under the next one."""
+    return max(0.0, _play_len(song, True) - _play_len(song, False))
+
+
+def _play_len(song: dict, last: bool) -> float:
+    """Seconds a song takes on air: to its segue, or to its end if nothing follows it this hour."""
+    start = song.get("cue_in") or 0.0
+    stop = (song.get("cue_out") or song["duration"]) if last else (song.get("segue") or song.get("cue_out") or song["duration"])
+    return max(0.0, stop - start)
 
 
 def _clock(epoch: float | None, tz) -> str:

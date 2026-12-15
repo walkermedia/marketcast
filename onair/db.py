@@ -106,6 +106,13 @@ DEFAULT_SETTINGS = {
     "max_overlap_s": 8.0,              # longest an outgoing song keeps playing under the next
     "overlap_fade_s": 2.0,             # how it fades when cut short
     "hard_fade_s": 2.0,                # fade of whatever is playing when a hard-timed item starts
+    "hours": {                         # hour format: music only between two marks, timed to land exactly
+        "on": False,
+        "start": "06:00",              # first song starts here (after news)
+        "end": "59:50",                # last song ends here (before the legal ID)
+        "max_stretch_pct": 4.0,        # songs may play up to this much faster or slower (same pitch)
+        "fade_s": 0.5,                 # fade of anything still playing at the end mark
+    },
     "default_artist_sep_min": 60,
     "default_title_sep_min": 180,
     "output": {

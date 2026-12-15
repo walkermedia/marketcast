@@ -1,11 +1,17 @@
 """Category scheduler: builds a day's log from clocks, or picks one song on demand.
 
 Categories hold songs (music) or imaging (IDs, liners, sweepers). Each category has
-separation rules: the same title won't repeat within `title_sep_min`, and the same
-artist won't play within `artist_sep_min` of another of their songs. Among the songs
-that pass, the one that has rested longest wins (with a little randomness among the
-top few, so rotations don't lock into a fixed order). If nothing passes, the artist
-rule is relaxed first, then the title rule, so a small category never leaves a hole.
+separation rules: the same title (by any artist, so two versions of "Silent Night"
+count) won't repeat within `title_sep_min`, and the same artist won't play within
+`artist_sep_min` of another of their songs. Among the songs that pass, the one that
+has rested longest wins (with a little randomness among the top few, so rotations
+don't lock into a fixed order). If nothing passes, the artist rule is relaxed first
+(but never to the same artist back to back), then the title rule, so a small category
+never leaves a hole.
+
+With the hour format on (settings "hours"), each hour's music runs from the start
+mark to the end mark: the last songs are chosen so the hour's music is as close as
+possible to the window, and the player's time scaling takes up the rest.
 
 A clock is an hour template: an ordered list of slots. Slot kinds:
   {"type": "category", "category": "Power"}
@@ -24,7 +30,7 @@ import random
 import re
 import time
 
-from .logs import item_length
+from .logs import item_length, parse_mmss
 
 DEFAULT_CLOCK = "Default"
 
@@ -33,6 +39,16 @@ def norm_artist(a: str | None) -> str:
     a = (a or "").lower()
     a = re.split(r"\s+(?:feat\.?|ft\.?|featuring|with|&|and|x|vs\.?)\s+", a)[0]
     return re.sub(r"^the\s+|[^a-z0-9]", "", a)
+
+
+def norm_title(t: str | None) -> str:
+    t = re.sub(r"\(.*?\)|\[.*?\]", "", (t or "").lower())
+    return re.sub(r"[^a-z0-9]", "", t.replace("&", "and"))
+
+
+def full_length(s: dict) -> float:
+    """Seconds from cue in to the song's end (how long it runs if nothing follows it)."""
+    return max(0.0, (s.get("cue_out") or s.get("duration") or 0) - (s.get("cue_in") or 0))
 
 
 class Scheduler:
@@ -160,25 +176,30 @@ class Scheduler:
         return slots
 
     # ------------------------------------------------------------ picking
-    def _history(self, t0: float, t1: float) -> tuple[dict, dict]:
-        """Times each song and artist aired or is scheduled around [t0, t1]."""
+    def _history(self, t0: float, t1: float) -> tuple[dict, dict, dict]:
+        """Times each song, artist and title aired or is scheduled around [t0, t1]."""
         songs: dict[int, list[float]] = {}
         artists: dict[str, list[float]] = {}
-        for r in self.db.q("SELECT song_id, artist, started FROM plays WHERE started >= ? AND song_id IS NOT NULL",
+        titles: dict[str, list[float]] = {}
+        for r in self.db.q("SELECT song_id, artist, title, started FROM plays WHERE started >= ? AND song_id IS NOT NULL",
                            (t0 - 86400 * 7,)):
             songs.setdefault(r["song_id"], []).append(r["started"])
             artists.setdefault(norm_artist(r["artist"]), []).append(r["started"])
+            titles.setdefault(norm_title(r["title"]), []).append(r["started"])
         d0 = self.logs.today(t0 - 86400)
-        for r in self.db.q("SELECT day, sched, song_id, artist FROM items WHERE day >= ? AND day <= ? AND "
+        for r in self.db.q("SELECT day, sched, song_id, artist, title FROM items WHERE day >= ? AND day <= ? AND "
                            "song_id IS NOT NULL AND sched IS NOT NULL AND state IN ('pending', 'playing')",
                            (d0, self.logs.today(t1 + 86400))):
             t = self.logs.day_start(r["day"]) + r["sched"]
             songs.setdefault(r["song_id"], []).append(t)
             artists.setdefault(norm_artist(r["artist"]), []).append(t)
-        return songs, artists
+            titles.setdefault(norm_title(r["title"]), []).append(t)
+        return songs, artists, titles
 
-    def pick(self, category: str, at: float, history=None, exclude: set | None = None) -> dict | None:
-        """The best song in `category` to air at unix time `at`."""
+    def pick(self, category: str, at: float, history=None, exclude: set | None = None,
+             fit: float | None = None) -> dict | None:
+        """The best song in `category` to air at unix time `at`. With `fit` (seconds), among the songs
+        that keep separation, the one whose length is closest to it."""
         cat = self.db.one("SELECT * FROM categories WHERE name = ?", (category,))
         if not cat:
             return None
@@ -188,38 +209,49 @@ class Scheduler:
             cands = [c for c in cands if c["id"] not in exclude] or cands
         if not cands:
             return None
-        songs, artists = history if history is not None else self._history(at - 3600, at + 3600)
+        songs, artists, titles = history if history is not None else self._history(at - 3600, at + 3600)
         tsep = (cat["title_sep_min"] or 0) * 60
         asep = (cat["artist_sep_min"] or 0) * 60
+        near = 15 * 60                                   # never the same artist or title this close
 
         def gap(times):
             return min((abs(at - t) for t in times), default=float("inf"))
 
         scored = []
         for c in cands:
-            tg = gap(songs.get(c["id"], ()))
+            tg = min(gap(songs.get(c["id"], ())), gap(titles.get(norm_title(c["title"]), ())))
             ag = gap(artists.get(norm_artist(c["artist"]), ())) if c["artist"] else float("inf")
-            rank = 0 if tg >= tsep and ag >= asep else 1 if tg >= tsep else 2 if tg > 60 else 3
+            rank = 0 if tg >= tsep and ag >= asep else 1 if tg >= tsep and ag >= near else 2 if tg >= tsep \
+                else 3 if tg >= near and ag >= near else 4 if tg > 60 else 5
             last = max((t for t in songs.get(c["id"], ()) if t <= at), default=0)
             scored.append((rank, last, c))
         best = min(s[0] for s in scored)
         pool = sorted((s for s in scored if s[0] == best), key=lambda s: s[1])
+        if fit is not None:
+            rested = pool[: max(3, len(pool) * 2 // 3)]   # fit by length among the better-rested songs
+            return min(rested, key=lambda s: abs(full_length(s[2]) - fit))[2]
         top = pool[: max(1, min(3, len(pool) // 4 + 1))]
         return self.rng.choice(top)[2]
 
     def _record(self, history, song: dict, at: float) -> None:
-        songs, artists = history
+        songs, artists, titles = history
         songs.setdefault(song["id"], []).append(at)
         artists.setdefault(norm_artist(song["artist"]), []).append(at)
+        titles.setdefault(norm_title(song["title"]), []).append(at)
 
     # ------------------------------------------------------------ building a day
     def build_day(self, day: str) -> list[dict]:
         start = self.logs.day_start(day)
         history = self._history(start, start + 86400)
         out: list[dict] = []
+        hours = self.db.settings().get("hours") or {}
+        fmt = bool(hours.get("on"))
+        if fmt:
+            m0, m1 = parse_mmss(hours.get("start") or "0:00"), parse_mmss(hours.get("end") or "60:00")
+            stretch = float(hours.get("max_stretch_pct", 4.0)) / 100
         for hour in range(24):
             h0 = hour * 3600.0
-            t = h0
+            t = h0 + (m0 if fmt else 0)
             slots = self.clock_for(day, hour)
             fill_cat = None
             first = True
@@ -237,7 +269,7 @@ class Scheduler:
                     item.update(sched=at, timing=s.get("timing") or "soft")
                     t = max(t, at)
                 elif first:
-                    item.update(sched=h0, timing="soft")
+                    item.update(sched=t, timing="soft")
                 else:
                     item["sched"] = round(t, 1)
                 first = False
@@ -245,25 +277,56 @@ class Scheduler:
                 t += item_length(item)
             # top the hour up from its last music category
             guard = 0
-            while fill_cat and t < h0 + 3600 - 45 and guard < 40:
+            if not fmt:
+                while fill_cat and t < h0 + 3600 - 45 and guard < 40:
+                    guard += 1
+                    item = self._slot_item({"type": "category", "category": fill_cat}, start + t, history)
+                    if not item:
+                        break
+                    item["sched"] = round(t, 1)
+                    item["data"] = {"fill": True}
+                    out.append(item)
+                    t += item_length(item)
+                continue
+            # hour format: fill to the end mark, choosing the last songs to fit the time left
+            end = h0 + m1
+            longest = max((full_length(s) for s in self.db.q(
+                "SELECT duration, cue_in, cue_out FROM songs WHERE category = ? AND enabled = 1 AND missing = 0",
+                (fill_cat,))), default=0) if fill_cat else 0
+            while fill_cat and guard < 60:
                 guard += 1
-                item = self._slot_item({"type": "category", "category": fill_cat}, start + t, history)
+                left = end - t
+                if left <= (end - h0 - m0) * stretch * 0.25:      # close enough: scaling takes up the rest
+                    break
+                fit = left if left <= longest * 1.6 else None
+                item = self._slot_item({"type": "category", "category": fill_cat}, start + t, history, fit=fit)
                 if not item:
+                    break
+                if fit is not None and full_length(item) - left > left:
+                    self._unrecord(history, item, start + t)       # adding it would overshoot more than stopping short
                     break
                 item["sched"] = round(t, 1)
                 item["data"] = {"fill": True}
                 out.append(item)
                 t += item_length(item)
+                if fit is not None and abs(full_length(item) - left) <= (end - h0 - m0) * stretch * 0.5:
+                    break                                          # it lands on the end mark (scaled)
         return out
+
+    def _unrecord(self, history, item: dict, at: float) -> None:
+        songs, artists, titles = history
+        for d, k in ((songs, item["song_id"]), (artists, norm_artist(item["artist"])), (titles, norm_title(item["title"]))):
+            if at in d.get(k, ()):
+                d[k].remove(at)
 
     def _kind(self, category: str) -> str:
         r = self.db.one("SELECT kind FROM categories WHERE name = ?", (category,))
         return r["kind"] if r else "music"
 
-    def _slot_item(self, s: dict, at: float, history) -> dict | None:
+    def _slot_item(self, s: dict, at: float, history, fit: float | None = None) -> dict | None:
         t = s["type"]
         if t == "category":
-            song = self.pick(s["category"], at, history)
+            song = self.pick(s["category"], at, history, fit=fit)
             if not song:
                 return None
             self._record(history, song, at)

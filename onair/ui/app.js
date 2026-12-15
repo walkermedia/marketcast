@@ -264,7 +264,7 @@ function drawNowPlaying() {
   if (m) {
     kids.push(h("div", { class: "body" },
         h("div", {}, h("div", { class: "t" }, m.title || "?"), h("div", { class: "a" }, m.artist || ""),
-          h("div", { class: "meta" }, [m.category, m.album, m.year].filter(Boolean).join(" · "))),
+          h("div", { class: "meta" }, [m.category, m.album, m.year, m.rate && m.rate !== 1 ? `time-scaled ${ratePct(m.rate)}` : null].filter(Boolean).join(" · "))),
         h("div", { class: "clocks" },
           h("div", { class: "intro" }, h("div", { class: "k" }, "Intro"), h("div", { class: "v", id: "npintro" })),
           h("div", {}, h("div", { class: "k" }, "Segue in"), h("div", { class: "v", id: "npseg" })),
@@ -307,9 +307,12 @@ async function control(action, extra = {}) {
   if (r) setTimeout(refreshStatus, 250);
 }
 
+function ratePct(r) { const p = (r - 1) * 100; return `${p > 0 ? "+" : "−"}${Math.abs(p).toFixed(1)}%`; }
 function etaCell(it) {
   const off = it.offset != null && it.timing ? Math.round(it.offset) : null;
-  return [fmtClock(it.eta), off ? h("span", { class: "small " + (off > 0 ? "late" : "early"), title: off > 0 ? "late for its time" : "early for its time" }, ` ${off > 0 ? "+" : "−"}${fmtLen(Math.abs(off))}`) : null].filter((x) => x != null);
+  const scaled = it.type === "song" && it.rate && Math.abs(it.rate - 1) >= 0.0005;
+  return [fmtClock(it.eta), off ? h("span", { class: "small " + (off > 0 ? "late" : "early"), title: off > 0 ? "late for its time" : "early for its time" }, ` ${off > 0 ? "+" : "−"}${fmtLen(Math.abs(off))}`) : null,
+    scaled ? h("span", { class: "small muted", title: it.rate > 1 ? "played this much faster (same pitch) so the hour ends on its mark" : "played this much slower (same pitch) so the hour ends on its mark" }, ` ${ratePct(it.rate)}`) : null].filter((x) => x != null);
 }
 const LOG_HEAD = (timeLabel) => h("thead", {}, h("tr", {}, [timeLabel, "Timing", "Title", "Artist", "Category", "Length", ""].map((x, i) => h("th", { class: i === 5 ? "num" : "" }, x))));
 function timingCell(it) {
@@ -859,6 +862,8 @@ VIEWS.settings = () => {
       level_songs: C(s.level_songs), target_db: I(s.target_db, { class: "num" }), max_overlap_s: I(s.max_overlap_s, { class: "num" }),
       overlap_fade_s: I(s.overlap_fade_s, { class: "num" }), hard_fade_s: I(s.hard_fade_s, { class: "num" }),
       default_artist_sep_min: I(s.default_artist_sep_min, { class: "num" }), default_title_sep_min: I(s.default_title_sep_min, { class: "num" }),
+      hr_on: C(s.hours?.on), hr_start: I(s.hours?.start, { class: "num", placeholder: "06:00" }), hr_end: I(s.hours?.end, { class: "num", placeholder: "59:50" }),
+      hr_stretch: I(s.hours?.max_stretch_pct, { class: "num" }), hr_fade: I(s.hours?.fade_s, { class: "num" }),
       id_from_filename: I(s.id_from_filename, { style: "min-width:260px" }),
       lw: C(o.livewire), channel: I(o.channel, { class: "num" }), address: I(o.address, { placeholder: "optional, e.g. 239.192.15.161" }), port: I(o.port, { class: "num" }),
       interface: I(o.interface), packet_ms: Sel(o.packet_ms, [[1, "1 ms (AES67)"], [5, "5 ms (standard stream)"], [0.25, "0.25 ms (Livestream)"], [2, "2 ms"], [4, "4 ms"]]),
@@ -893,6 +898,10 @@ VIEWS.settings = () => {
         h("label", { class: "chk" }, f.level_songs, "Even out song loudness"), field("Loudness target (dB)", f.target_db),
         field("Longest overlap (s)", f.max_overlap_s, "an outgoing song's tail under the next"), field("Overlap fade (s)", f.overlap_fade_s),
         field("Hard-time fade (s)", f.hard_fade_s), field("Default artist sep (min)", f.default_artist_sep_min), field("Default title sep (min)", f.default_title_sep_min))),
+      h("fieldset", {}, h("legend", {}, "Hour format"),
+        h("p", { class: "small muted", style: "margin-top:0" }, "Music only between two marks each hour, timed to land exactly: the first song starts on the start mark, and songs play slightly faster or slower (same pitch) so the last one ends on the end mark. The rest of the hour is silent, for news and the legal ID."),
+        h("div", { class: "row" }, h("label", { class: "chk" }, f.hr_on, "Use the hour format"), field("Music starts (mm:ss)", f.hr_start), field("Music ends (mm:ss)", f.hr_end),
+          field("Most time scaling (%)", f.hr_stretch, "4% is hard to hear; up to 10"), field("Fade at the end mark (s)", f.hr_fade))),
       h("fieldset", {}, h("legend", {}, "Livewire output"),
         h("div", { class: "row" }, h("label", { class: "chk" }, f.lw, "Send to Livewire"), field("Channel", f.channel, "1–32767"), field("Or address", f.address), field("Port", f.port),
           field("This server's Livewire IP", f.interface, "0.0.0.0 = the default interface")),
@@ -911,6 +920,7 @@ VIEWS.settings = () => {
           station_name: f.station_name.value.trim(), timezone: f.timezone.value.trim(), mode: f.mode.value, fill: f.fill.value, autostart: f.autostart.checked,
           level_songs: f.level_songs.checked, target_db: num(f.target_db), max_overlap_s: num(f.max_overlap_s), overlap_fade_s: num(f.overlap_fade_s), hard_fade_s: num(f.hard_fade_s),
           default_artist_sep_min: num(f.default_artist_sep_min), default_title_sep_min: num(f.default_title_sep_min), id_from_filename: f.id_from_filename.value,
+          hours: { on: f.hr_on.checked, start: f.hr_start.value.trim() || "06:00", end: f.hr_end.value.trim() || "59:50", max_stretch_pct: num(f.hr_stretch) ?? 4, fade_s: num(f.hr_fade) ?? 0.5 },
           output: { livewire: f.lw.checked, channel: num(f.channel) || 0, address: f.address.value.trim(), port: num(f.port) || 5004, interface: f.interface.value.trim() || "0.0.0.0",
             packet_ms: +f.packet_ms.value, bits: +f.bits.value, ttl: num(f.ttl) || 15, dscp: num(f.dscp) ?? 34, level_db: num(f.level_db) || 0,
             clock: f.clock.value, follow_channel: num(f.follow_channel) || 0, follow_address: f.follow_address.value.trim(), sap: f.sap.checked },

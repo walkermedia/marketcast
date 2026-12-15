@@ -463,6 +463,15 @@ def make_handler(st, users: UserStore, token: str | None):
             if "channel" in o and not 1 <= int(o["channel"] or 0) <= 32767 and not (o.get("address") or
                                                                                    before["output"].get("address")):
                 raise ValueError("Livewire channel must be 1-32767")
+            hr = new.get("hours") or {}
+            if hr:
+                from .logs import parse_mmss
+                a = parse_mmss(hr.get("start", before["hours"]["start"]))
+                b = parse_mmss(hr.get("end", before["hours"]["end"]))
+                if b - a < 300:
+                    raise ValueError("the hour's music must end at least 5 minutes after it starts")
+                if not 0 <= float(hr.get("max_stretch_pct", 4)) <= 10:
+                    raise ValueError("time scaling can be at most 10%")
             if "mode" in new and new["mode"] not in ("auto", "manual"):
                 raise ValueError("mode must be auto or manual")
             for c in new.get("cues") or []:

@@ -99,7 +99,9 @@ columns come out wrong, set the layout in Settings → GSelector import.
 
 The Scheduler tab is used for any day without a GSelector log.
 
-- **Categories** carry artist and title separation in minutes.
+- **Categories** carry artist and title separation in minutes. Title separation counts
+  every version of a title ("Winter Wonderland" by anyone), and the same artist or title
+  never plays back to back, even when a small category has to relax its rules.
 - **Clocks** list an hour's slots, in order: a song from a category, a note, a cue, or a
   stop. Each slot can have an optional *mm:ss* soft or hard time.
 - **The week grid** says which clock plays each hour. A clock named *Default* plays wherever
@@ -108,6 +110,23 @@ The Scheduler tab is used for any day without a GSelector log.
   categories.
 
 Tomorrow is scheduled from 8 pm each evening. The Log tab can also schedule any day by hand.
+
+## Hour format (news hole and legal ID)
+
+Settings > Hour format plays music only between two marks each hour, timed to land exactly.
+For example, with a start mark of 06:00 and an end mark of 59:50:
+
+- From :59:50 to :06:00 the output is silent, for network news and the legal ID. Anything
+  still playing at :59:50 fades out over half a second.
+- The hour's first song starts on :06:00 to the sample.
+- Songs play slightly faster or slower (time scaling, same pitch, up to 4% by default) so the
+  last one ends exactly on :59:50. The rate is worked out again as each song starts, so live
+  edits, skips and Next are absorbed. The On Air page shows each song's rate (+1.2%).
+- If an hour can't be made to fit within that, onair adds a song that fits from the same
+  category, or drops one, and notes it in the event list.
+- Days scheduled from categories fill each hour's window, choosing the last songs by length.
+  An imported log should already put its hour starts at :06:00 (soft) with about 53:50 of
+  music per hour.
 
 ## Adding music
 

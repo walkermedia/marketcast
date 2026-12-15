@@ -290,6 +290,18 @@ class LogStore:
         return len(between)
 
 
+def parse_mmss(s: str) -> float:
+    """'06:00', '59:50', '6' (minutes) -> seconds into the hour."""
+    s = str(s).strip()
+    m = s.split(":")
+    if not 1 <= len(m) <= 2 or not all(p.strip().replace(".", "", 1).isdigit() for p in m):
+        raise ValueError(f"can't read {s!r} as mm:ss")
+    secs = int(m[0]) * 60 + (float(m[1]) if len(m) == 2 else 0)
+    if not 0 <= secs <= 3600 or (len(m) == 2 and float(m[1]) >= 60):
+        raise ValueError(f"{s!r} isn't a time within the hour (mm:ss)")
+    return secs
+
+
 def parse_clock_time(s: str) -> float:
     """'14:03', '2:03:30 PM', '14:03:30.5' -> seconds after midnight."""
     s = s.strip().upper()

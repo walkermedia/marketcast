@@ -451,3 +451,104 @@ def test_wideorbit_cart_ids_in_file_names():
         m = re.match(rx, stem)
         assert (m.group(1) if m else None) == want, stem
     assert guess_from_name("DA1127 Hall & Oates - Jingle Bell Rock") == ("Hall & Oates", "Jingle Bell Rock")
+
+
+def test_time_stretch_keeps_pitch_and_length():
+    from onair.stretch import Stretcher
+    t = np.arange(SR * 8) / SR
+    x = 0.4 * np.sin(2 * np.pi * 440 * t) + 0.2 * np.sin(2 * np.pi * 110 * t) * (np.sin(2 * np.pi * 2 * t) > 0)
+    d = (np.stack([x, x], 1) * 32767 * 0.8).astype(np.int16)
+    s = Stretcher(d, 500, 1.0)
+    assert np.abs(s.read(SR) - d[500:500 + SR] / 32768).max() < 1e-6       # rate 1: the input, untouched
+    for r in (0.96, 1.04):
+        s = Stretcher(d, 0, r)
+        y = np.concatenate([s.read(960) for _ in range(int(7 * SR / r / 960))])
+        assert abs(s.pos - 7 * SR) < 0.02 * SR                              # 7 s of input in 7/r s of output
+        seg = y[2 * SR:3 * SR, 0]
+        f = np.fft.rfftfreq(SR, 1 / SR)[np.argmax(np.abs(np.fft.rfft(seg * np.hanning(SR))))]
+        assert abs(f - 440) < 2                                             # same pitch
+
+
+@pytest.mark.parametrize("end", [55, 59])
+def test_hour_format_lands_on_the_marks(station, end):
+    db, lib, logs, sch = station
+    day = "2026-12-26"
+    # a short "hour": music from :00:10 to :00:55 (squeeze) or :00:59 (stretch); the songs need 46.75 s
+    db.save_settings({"hours": {"on": True, "start": "00:10", "end": f"00:{end}", "max_stretch_pct": 6, "fade_s": 0.5}})
+    try:
+        rows = songs(db, "Hit 0", "Hit 1", "Hit 2", "Hit 3", "Hit 4")
+        assert abs(sum(_pl(r, i == 4) for i, r in enumerate(rows)) - 46.75) < 0.01
+        load(logs, day, rows)
+        sim = Sim(db, lib, logs, day_epoch(day, 3600 * 5))        # 05:00:00, in the news hole
+        audio = sim.run(end + 6)
+        plays = db.q("SELECT * FROM plays ORDER BY started")
+        assert [p["title"] for p in plays] == ["Hit 0", "Hit 1", "Hit 2", "Hit 3", "Hit 4"]
+        assert abs(plays[0]["started"] - day_epoch(day, 3600 * 5 + 10)) < 0.002      # first song on the start mark
+        assert np.abs(audio[: 10 * SR - 10]).max() < 1e-4                             # silence before it
+        assert abs(plays[-1]["ended"] - day_epoch(day, 3600 * 5 + end)) < 0.03        # last song ends on the end mark
+        assert np.abs(audio[int((end + 0.05) * SR):]).max() < 1e-4                    # and silence after
+        on_air = sum(p["seconds"] for p in plays)
+        assert on_air > 46.75 * 1.0 * (1 if end == 59 else 0.9)
+        st = sim.p.status()
+        assert st["idle"] == "hour"
+        assert any("Hour end mark" in e["text"] for e in st["events"])
+    finally:
+        db.save_settings({"hours": {"on": False}})
+
+
+def _pl(song, last):
+    from onair.player import _play_len
+    return _play_len(song, last)
+
+
+def test_scheduler_fills_the_hour_window(station):
+    db, lib, logs, sch = station
+    sch.save_clock("Music", [{"type": "category", "category": "Power"}, {"type": "category", "category": "Gold"}])
+    sch.save_grid([["Music"] * 24 for _ in range(7)])
+    db.save_settings({"hours": {"on": True, "start": "00:10", "end": "01:50", "max_stretch_pct": 4}})
+    try:
+        day = "2026-12-27"
+        sch.generate_day(day)
+        items = logs.items(day)
+        by_hour = {}
+        for i in items:
+            by_hour.setdefault(int(i["sched"] // 3600), []).append(i)
+        assert sorted(by_hour) == list(range(24))
+        lens = {s["id"]: s for s in db.q("SELECT * FROM songs")}
+        from onair.player import _play_len
+        for h, its in by_hour.items():
+            assert its[0]["sched"] == h * 3600 + 10 and its[0]["timing"] == "soft"       # starts on the start mark
+            need = sum(_play_len(lens[x["song_id"]], k == len(its) - 1) for k, x in enumerate(its))
+            assert abs(need / 100 - 1) <= 0.04 + 1e-9, (h, need)                       # scalable to the 100 s window
+        seq = [i for i in items]
+        for a, b in zip(seq, seq[1:]):
+            assert norm_artist(a["artist"]) != norm_artist(b["artist"]) or a["category"] == "Gold" and \
+                len({x["artist"] for x in seq if x["category"] == "Gold"}) < 3
+            assert a["title"] != b["title"]
+    finally:
+        db.save_settings({"hours": {"on": False}})
+
+
+def test_hour_format_adds_or_drops_a_song_when_scaling_cant_fix_it(station):
+    db, lib, logs, sch = station
+    db.save_settings({"hours": {"on": True, "start": "00:10", "end": "00:55", "max_stretch_pct": 4, "fade_s": 0.5}})
+    try:
+        # three songs (~28 s) for a 45 s window: too short even at -4%, so the player adds one
+        day = "2026-12-28"
+        load(logs, day, songs(db, "Hit 0", "Hit 1", "Hit 2"))
+        for it in logs.items(day):
+            it["category"] = "Power"
+        db.x("UPDATE items SET category = 'Power' WHERE day = ?", (day,))
+        sim = Sim(db, lib, logs, day_epoch(day, 3600 * 5 + 5))
+        sim.run(52)
+        assert any("short: added" in e["text"] for e in sim.p.events)
+        assert len(logs.items(day)) >= 4
+        # seven songs (~66 s) for 45 s: too long even at +4%, so it drops what it must
+        day = "2026-12-29"
+        load(logs, day, songs(db, "Hit 0", "Hit 1", "Hit 2", "Hit 3", "Hit 4", "Hit 5", "Oldie 0"))
+        sim = Sim(db, lib, logs, day_epoch(day, 3600 * 5 + 5))
+        sim.run(52)
+        assert any("long: dropped" in e["text"] for e in sim.p.events)
+        assert sum(1 for i in logs.items(day) if i["state"] == "skipped") >= 1
+    finally:
+        db.save_settings({"hours": {"on": False}})
