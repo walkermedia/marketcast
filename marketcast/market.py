@@ -191,6 +191,10 @@ class Market:
 
         mix = cfg.get("mix", {})
         self.duck = db_to_gain(mix.get("duck_db", -12))
+        # Rejoin cuts: "over" = the network comes back ducked and the cut plays over its
+        # rejoin audio (default); "clear" = the cut is the break's last item, network still muted.
+        self.rejoin_mode = str(mix.get("rejoin_mix") or "over").lower()
+        self.rejoin_duck = db_to_gain(mix.get("rejoin_duck_db", mix.get("duck_db", -12)))
         self.duck_lead = int(mix.get("duck_lead_ms", 150) * SR / 1000)
         self.break_lead = int(mix.get("fade_ms", 60) * SR / 1000)
         self.net_gain_db = db_to_gain(mix.get("network_db", 0))
@@ -386,7 +390,7 @@ class Market:
             return
         bp = self.break_player
         finish = self.end_policy == "finish" and reason != "max_break_s" and bp and not bp.done
-        cut = self._rejoin_cut()
+        cut = self._rejoin_cut() if self.rejoin_mode == "clear" else None  # "over": picked at the rejoin
         if not finish and not cut:
             self._rejoin(reason)
             return
@@ -411,6 +415,11 @@ class Market:
         self.rejoin_pending = False
         self.pending_reason = None
         self._event("BREAK_END", "break", detail=f"{reason} after {self.break_frames / SR:.1f}s")
+        if self.rejoin_mode != "clear":
+            cut = self._rejoin_cut()
+            if cut:  # plays over the network's own rejoin audio, which comes back ducked under it
+                self.overlay_queue.appendleft((cut, "rejoin"))
+                self.cache.request(cut)
 
     # ------------------------------------------------------------ audio
     def render(self, net: np.ndarray, net_ok: bool) -> np.ndarray:
@@ -454,13 +463,16 @@ class Market:
             gains = {**self.gains, kind: self.under_gain[kind]} if under else self.gains
             self.overlay = ClipPlayer(self.cache, [(path, kind)], gains, self._player_event)
             self.overlay_under = under
-            self.overlay_delay = 0 if under else self.duck_lead  # nothing to duck first
+            # Nothing to duck first when the ID plays under, or when the network is only now
+            # coming back from a break (it fades straight in at the ducked level).
+            self.overlay_delay = 0 if under or kind == "rejoin" else self.duck_lead
+            self.overlay_duck = self.rejoin_duck if kind == "rejoin" else self.duck
             self.overlay_kill = False
             self.ov_ramp.value = 1.0
 
         # Network bus.
         ducking = self.overlay is not None and not self.overlay_kill and not getattr(self, "overlay_under", False)
-        net_target = 0.0 if self.in_break else (self.duck if ducking else 1.0)
+        net_target = 0.0 if self.in_break else (getattr(self, "overlay_duck", self.duck) if ducking else 1.0)
         out = net * (self.net_ramp.run(net_target, n) * self.net_gain_db)
 
         # Break bus.

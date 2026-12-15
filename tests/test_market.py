@@ -253,7 +253,7 @@ if __name__ == "__main__":
 
 # ---------------------------------------------------------------- rejoin cut
 def test_rejoin_cue_plays_rejoin_cut_then_network(tmp_path):
-    m = make_market(tmp_path, rejoin=True)
+    m = make_market(tmp_path, rejoin=True, rejoin_mix="clear")
     m.cue(Cue("break_start", break_id="A"))
     run(m, 0.5)                                  # into spot 1
     m.cue(Cue("break_end"))
@@ -264,7 +264,7 @@ def test_rejoin_cue_plays_rejoin_cut_then_network(tmp_path):
 
 
 def test_timed_break_ends_with_rejoin_cut(tmp_path):
-    m = make_market(tmp_path, slot_duration=1.5, rejoin=True)
+    m = make_market(tmp_path, slot_duration=1.5, rejoin=True, rejoin_mix="clear")
     m.cue(Cue("break_start", break_id="A"))
     x = run(m, 4.0)
     assert abs(level_at(x, 1.0) - 0.3) < 1e-3   # spot
@@ -275,7 +275,7 @@ def test_timed_break_ends_with_rejoin_cut(tmp_path):
 
 
 def test_finish_policy_plays_current_spot_then_rejoin_cut(tmp_path):
-    m = make_market(tmp_path, rejoin=True, break_end_policy="finish")
+    m = make_market(tmp_path, rejoin=True, rejoin_mix="clear", break_end_policy="finish")
     m.cue(Cue("break_start", break_id="A"))
     run(m, 0.3)
     m.cue(Cue("break_end"))
@@ -292,3 +292,39 @@ def test_no_rejoin_audio_means_straight_back(tmp_path):
     m.cue(Cue("break_end"))
     x = run(m, 0.5)
     assert not m.in_break and abs(level_at(x, 0.4) - 0.5) < 1e-2
+
+
+# Default: the rejoin cut plays over the network's own rejoin audio.
+NET, CUT = 0.5, 0.4
+
+
+def test_rejoin_cut_plays_over_returning_network(tmp_path):
+    m = make_market(tmp_path, rejoin=True)       # rejoin_mix defaults to "over"
+    m.cue(Cue("break_start", break_id="A"))
+    run(m, 0.5)
+    m.cue(Cue("break_end"))
+    x = run(m, 2.0)
+    assert not m.in_break                        # the network is back at once...
+    duck = 10 ** (-20 / 20)                    # the helper's duck_db: rejoin cuts duck like liners
+    assert abs(level_at(x, 0.5) - (NET * duck + CUT)) < 1e-2   # ...ducked, with the cut over it
+    assert abs(level_at(x, 1.8) - NET) < 1e-2    # cut over: network at full level
+    assert [e for e in m.recent if e["event"] == "PLAY"][-1]["kind"] == "rejoin"
+
+
+def test_rejoin_cut_over_network_own_duck_level(tmp_path):
+    m = make_market(tmp_path, slot_duration=1.0, rejoin=True, rejoin_duck_db=-6)
+    m.cue(Cue("break_start", break_id="A"))
+    x = run(m, 3.5)                              # timed break: ends after 1 s on its own
+    assert abs(level_at(x, 1.6) - (NET * 10 ** (-6 / 20) + CUT)) < 1e-2
+    assert abs(level_at(x, 3.3) - NET) < 1e-2
+
+
+def test_rejoin_cut_over_network_after_finishing_spot(tmp_path):
+    m = make_market(tmp_path, rejoin=True, break_end_policy="finish")
+    m.cue(Cue("break_start", break_id="A"))
+    run(m, 0.3)
+    m.cue(Cue("break_end"))
+    x = run(m, 3.0)
+    assert abs(level_at(x, 0.5) - 0.3) < 1e-3   # current spot finishes in the clear
+    assert abs(level_at(x, 1.3) - (NET * 10 ** (-20 / 20) + CUT)) < 1e-2   # then network + cut
+    assert abs(level_at(x, 2.8) - NET) < 1e-2

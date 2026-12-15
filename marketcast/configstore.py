@@ -250,6 +250,12 @@ class ConfigStore:
             except Exception:  # noqa: BLE001
                 errs.append(f"market {mid}: unknown timezone {m.get('timezone')!r}")
             mix = m.get("mix") or {}
+            rv = mix.get("rejoin_mix")
+            if rv is not None and str(rv).lower() not in ("over", "clear"):
+                errs.append(f"market {mid}: mix.rejoin_mix must be over or clear, not {rv!r}")
+            for key in ("rejoin_duck_db", "rejoin_db"):
+                if mix.get(key) is not None and not isinstance(mix.get(key), (int, float)):
+                    errs.append(f"market {mid}: mix.{key} must be a number of dB, like -12")
             for k in ("liner", "legal_id"):
                 v = mix.get(f"{k}_mix")
                 if v is not None and str(v).lower() not in ("over", "under"):

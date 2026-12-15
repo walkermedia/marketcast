@@ -70,12 +70,19 @@ How a local break gets its content:
 5. The break ends on `BREAK_END`, after `dur=` seconds, or after
    `max_break_s` (default 360 s) as a safety net.
 6. If the market has audio in its **rejoin** folder (`<market>/rejoin`, or
-   `_shared/rejoin` for every market), one cut plays as the last item of the
-   break, in the clear. The network comes back when it ends, so the network's
-   return is delayed by the cut's length. With the `finish` policy, the current
-   spot ends first and then the cut plays. If both folders are empty, the break
-   ends straight back to the network. Upload rejoin cuts on the **Audio** tab;
-   `mix.rejoin_db` sets their level.
+   `_shared/rejoin` for every market), one cut plays as the break ends, how
+   ever it ends. Upload rejoin cuts on the **Audio** tab. If both folders are
+   empty, the break ends straight back to the network.
+   - **Over the network's rejoin** (default, `mix.rejoin_mix: over`): the
+     network comes straight back, ducked, and the cut plays over its rejoin
+     music or bed. Then the network rises to full level.
+     `mix.rejoin_duck_db` sets how far the network ducks (default: same as
+     under liners).
+   - **In the clear** (`mix.rejoin_mix: clear`): the cut is the break's last
+     item, with the network still muted. The network comes back when it ends,
+     so its return is delayed by the cut's length.
+   - With the `finish` policy, the current spot ends first either way.
+     `mix.rejoin_db` sets the cut's level.
 
 Safety nets:
 

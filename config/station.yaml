@@ -155,11 +155,13 @@ market_defaults:
     promos:    { path: ["{market}/promos", "_shared/promos"], mode: shuffle }
     fill:      { path: ["{market}/fill", "_shared/fill"], mode: shuffle }   # plays when local spots run short
     fallback:  { path: ["{market}/fallback", "_shared/fallback"], mode: shuffle }  # plays if the network feed dies
-    rejoin:    { path: ["{market}/rejoin", "_shared/rejoin"], mode: shuffle }      # last item of every break (empty = none)
+    rejoin:    { path: ["{market}/rejoin", "_shared/rejoin"], mode: shuffle }      # plays as every break ends (empty = none)
   traffic_dir: "{market}/traffic"      # optional daily logs YYYY-MM-DD.csv override clock rotations
   mix:
     duck_db: -12          # network level under liners / IDs
     # legal_id_mix: under # play legal IDs beneath the network at full level (default: over, network ducks)
+    # rejoin_mix: clear   # rejoin cuts: over (default: over the network's rejoin audio, ducked) | clear
+    # rejoin_duck_db: -12 # network level under rejoin cuts (default: duck_db)
     # legal_id_under_db: -12
     duck_ms: 250          # duck ramp time
     duck_lead_ms: 150     # start ducking this long before the liner
