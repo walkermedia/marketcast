@@ -91,6 +91,9 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+ID_FROM_FILENAME = r"^([A-Za-z]{0,3}\d{3,}[A-Za-z0-9]*)(?=[\s_.-]|$)"
+OLD_ID_FROM_FILENAME = (r"^([A-Za-z]?\d{4,})(?=[\s_.-]|$)",)
+
 DEFAULT_SETTINGS = {
     "station_name": "On Air",
     "timezone": os.environ.get("TZ") or "America/New_York",
@@ -132,7 +135,8 @@ DEFAULT_SETTINGS = {
         "match": "id_then_title",      # id_then_title | id | title
         "soft_hours": True,            # first item of each hour is a soft-timed start
     },
-    "id_from_filename": r"^([A-Za-z]?\d{4,})(?=[\s_.-]|$)",   # song ID from the file name ("12345 Artist - Title")
+    # song ID from the file name: "12345 Artist - Title", or a WideOrbit-style cart "DA1127 Artist - Title"
+    "id_from_filename": ID_FROM_FILENAME,
 }
 
 
@@ -195,6 +199,8 @@ class DB:
             if self._settings is None:
                 stored = {r["k"]: json.loads(r["v"]) for r in self.q("SELECT k, v FROM settings")}
                 self._settings = deep_merge(DEFAULT_SETTINGS, stored)
+                if self._settings.get("id_from_filename") in OLD_ID_FROM_FILENAME:
+                    self._settings["id_from_filename"] = ID_FROM_FILENAME     # an untouched old default
             return copy.deepcopy(self._settings)
 
     def save_settings(self, new: dict) -> dict:

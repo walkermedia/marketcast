@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import random
 import subprocess
 import time
@@ -438,3 +439,15 @@ def test_runs_as_music_folder_owner(monkeypatch):
     assert m._run_as("/music") == (1234, 1234, True)
     monkeypatch.setattr(m.os, "stat", fake_stat(1000, 50))
     assert m._run_as("/music") == (1234, 1234, False)
+
+
+def test_wideorbit_cart_ids_in_file_names():
+    from onair.db import DEFAULT_SETTINGS
+    rx = DEFAULT_SETTINGS["id_from_filename"]
+    for stem, want in (("DA1127 Hall & Oates - Jingle Bell Rock", "DA1127"), ("DA1127", "DA1127"),
+                       ("30006 Ada Wilde - Silver Road", "30006"), ("A1234_Song", "A1234"),
+                       ("KANSAS - Carry On", None), ("U2 - One", None), ("Hall & Oates - Kiss On My List", None),
+                       ("1999 - Prince", "1999")):
+        m = re.match(rx, stem)
+        assert (m.group(1) if m else None) == want, stem
+    assert guess_from_name("DA1127 Hall & Oates - Jingle Bell Rock") == ("Hall & Oates", "Jingle Bell Rock")

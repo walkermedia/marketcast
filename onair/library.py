@@ -115,7 +115,7 @@ def probe(path: str) -> tuple[dict, np.ndarray]:
 
 def guess_from_name(stem: str) -> tuple[str | None, str | None]:
     """'Artist - Title' file names, with an optional leading ID ('12345 Artist - Title')."""
-    s = re.sub(r"^[A-Za-z]?\d{4,}(?:[\s_.]+|\s*-\s*(?=.* - ))", "", stem).replace("_", " ").strip()
+    s = re.sub(r"^[A-Za-z]{0,3}\d{3,}[A-Za-z0-9]*(?:[\s_.]+|\s*-\s*(?=.* - ))", "", stem).replace("_", " ").strip()
     if " - " in s:
         a, _, t = s.partition(" - ")
         return a.strip() or None, t.strip() or None
