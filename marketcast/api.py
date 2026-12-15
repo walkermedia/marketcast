@@ -11,6 +11,8 @@ POST /api/password             {"current", "new"}: change your own password
 GET  /api/users                (admin) list users
 POST /api/users                (admin) {"action": "add|update|remove|revoke", "username", "role", "password"}
 GET  /api/inspector?network=id the Icecast feed's metadata changes and what each one cued
+POST /api/diagnose             (editor) {"network": id} or {"urls": [...], "username", "password"}: check
+                               each stream step by step (address, route, connect, sign-in, audio, decode)
 POST /api/triggers/test        {"rules": [...], "samples": [{"StreamTitle": "..."}, ...]} -> what each would cue
 POST /api/cue                  {"action": "liner|legal_id|break_start|break_end|break_toggle",
                                 "markets": ["kabc", ...] (optional, default all),
@@ -416,6 +418,8 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
                 return self._media_delete(body) if self._need("editor") else None
             if path == "/api/cue":
                 return self._cue(body) if self._need("operator") else None
+            if path == "/api/diagnose":
+                return self._diagnose(body) if self._need("editor") else None
             if path == "/api/triggers/test":
                 return self._triggers_test(body) if self._need("viewer") else None
             if path == "/api/restart":
@@ -534,6 +538,29 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
                           for r in cfg.get("triggers") or []],
                 "entries": list(getattr(src, "meta_log", []))[::-1],
             }))
+
+        def _diagnose(self, body: dict):
+            """Step-by-step check of incoming stream URLs: the network's, or ones being edited."""
+            from .diagnose import diagnose_many
+            e = self._network_engine(body.get("network"))
+            src = (getattr(e, "cfg", {}) or {}).get("source") or {}
+            urls = body.get("urls")
+            if urls is None:
+                urls = src.get("urls") or ([src["url"]] if src.get("url") else [])
+                user, pw = src.get("username"), src.get("password")
+            else:
+                user = body.get("username") if body.get("username") is not None else src.get("username")
+                pw = body.get("password") if body.get("password") is not None else src.get("password")
+            if isinstance(urls, str):
+                urls = [urls]
+            urls = [str(u).strip() for u in urls if str(u).strip()][:6]
+            if not urls:
+                kind = src.get("type") or "icecast"
+                return self._json(400, {"error": "no stream URLs to check" + (
+                    f" (this network's source is {kind}: see its packet counters on Status)" if kind != "icecast" else "")})
+            log.info("stream diagnosis of %d URL(s) by %s", len(urls), self._by())
+            reports = diagnose_many([{"url": u, "username": user, "password": pw} for u in urls])
+            return self._json(200, {"reports": reports})
 
         def _triggers_test(self, body: dict):
             """Run trigger rules (e.g. unsaved edits) over sample metadata, without cueing anything."""

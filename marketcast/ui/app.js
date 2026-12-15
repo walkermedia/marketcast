@@ -394,7 +394,9 @@ async function refreshStatus() {
   }
   const fe = $("#feederr");
   if (fe) fe.replaceChildren(...nets.filter((n) => !n.source.connected && n.source.last_error).map((n) =>
-    h("div", { class: "note" }, h("strong", {}, st.multi ? `${n.network_name} feed: ` : "Network feed: "), n.source.last_error)));
+    h("div", { class: "note" }, h("strong", {}, st.multi ? `${n.network_name} feed: ` : "Network feed: "), n.source.last_error,
+      can("editor") && (n.source.type || "icecast") === "icecast" ? h("button", { class: "small", style: "margin-left:10px",
+        onclick: () => { S.autoDiag = true; if (multi()) { S.net = n.network; localStorage.setItem("mc.net", n.network); } location.hash = "#inputs"; } }, "Diagnose") : null)));
   const rowFor = (m) => { try { return statusRow(m); } catch (e) {
     console.error("status row", m.id, e);
     return h("tr", {}, h("td", {}, h("strong", {}, m.name || m.id)), h("td", { colspan: 6, class: "bad small" }, `Couldn't show this market's status: ${e.message}`));
@@ -986,7 +988,11 @@ VIEWS.inputs = () => {
       field("Username", inp(src, ["username"], { ph: "if the stream needs one" }), "Listener sign-in, sent to every URL above."),
       field("Password", inp(src, ["password"], { type: "password", ph: src.username ? "required" : "" }), "Any characters are fine here."),
       urlCredNote(src),
-      h("div", {}, chk(src, ["fire_initial_cue"], "Act on a cue already in the metadata when connecting"))],
+      h("div", {}, chk(src, ["fire_initial_cue"], "Act on a cue already in the metadata when connecting")),
+      h("div", { class: "diagbar" },
+        h("button", { id: "diagbtn", onclick: () => runDiagnose(src) }, "Diagnose stream"),
+        h("span", { class: "help" }, "Checks each URL step by step from this server: address, route, connection, sign-in, audio and decoding. Uses what's typed here, saved or not.")),
+      h("div", { id: "diag-out", class: "diag-out" })],
     livewire: [field("Livewire channel", inp(src, ["channel"], { type: "number" }), lwAddr(src.channel)),
       field("…or stream address", inp(src, ["address"], { ph: "239.192.4.210" })),
       field("Backup channels", inp(src, ["backup_channels"], { ph: "1235, 1236", fmt: (v) => [].concat(v || []).join(", "), parse: (v) => v.split(",").map((x) => +x.trim()).filter((x) => x > 0) })),
@@ -1110,6 +1116,28 @@ function urlCredNote(src) {
   };
   return h("div", { class: "note" }, "A stream URL has a username and password in it. That works, but the password then shows in this box and in the YAML. ",
     h("button", { class: "small", onclick: move }, "Move them to the fields"));
+}
+
+// ---- Stream diagnosis: where exactly does the connection stop?
+const DIAG_ICON = { ok: "✓", warn: "!", fail: "✕", info: "i" };
+async function runDiagnose(src) {
+  const out = $("#diag-out"), btn = $("#diagbtn");
+  if (!out) return;
+  const urls = [].concat(src.urls || []).filter(Boolean);
+  if (!urls.length) return out.replaceChildren(h("div", { class: "note" }, "Enter a stream URL first."));
+  btn.disabled = true; btn.textContent = "Checking… (up to 30 s)";
+  out.replaceChildren(h("div", { class: "muted small" }, `Checking ${urls.length} URL${urls.length > 1 ? "s" : ""} from the marketcast server…`));
+  const r = await api("/api/diagnose", { method: "POST", body: { network: multi() ? NC().id : undefined, urls,
+    username: src.username ?? "", password: src.password ?? "" } });
+  btn.disabled = false; btn.textContent = "Diagnose stream";
+  if (!r.ok) return out.replaceChildren(h("div", { class: "note" }, `Couldn't run the check: ${r.data?.error || r.status}`));
+  out.replaceChildren(...r.data.reports.map((rep, i) => h("div", { class: `diag diag-${rep.result}` },
+    h("div", { class: "diag-head" }, h("span", { class: `diag-badge ${rep.result}` }, rep.result === "ok" ? "Works" : rep.result === "warn" ? "Works, with warnings" : "Not working"),
+      h("span", { class: "mono small" }, (urls.length > 1 ? (i ? `Backup ${i}: ` : "Primary: ") : "") + rep.url)),
+    h("div", { class: "diag-sum" }, rep.summary),
+    h("ol", { class: "diag-steps" }, ...rep.steps.map((s) => h("li", { class: "st-" + s.status },
+      h("span", { class: "di" }, DIAG_ICON[s.status] || "·"),
+      h("div", {}, h("strong", {}, s.step), " ", s.detail, s.hint ? h("div", { class: "hint" }, s.hint) : null)))))));
 }
 
 // ---- Icecast inspector: what the feed's metadata says, and what each change cued
@@ -1472,6 +1500,10 @@ function render() {
   drawNetPick();
   const y = window.scrollY;
   $("#view").replaceChildren(VIEWS[S.tab]());
+  if (S.autoDiag && S.tab === "inputs") {        // from Status' Diagnose button
+    S.autoDiag = false;
+    setTimeout(() => { $("#diagbtn")?.scrollIntoView({ block: "center" }); runDiagnose(NC().source || {}); }, 0);
+  }
   window.scrollTo(0, y);
 }
 window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); });
@@ -1481,6 +1513,22 @@ $("#validate").onclick = validate;
 $("#save").onclick = () => save();
 
 $("#me").onclick = meMenu;
+
+// ---- Theme: Auto (follow the computer) → Light → Dark, remembered in this browser
+const THEMES = [["auto", "◐", "Theme: Auto (follows this computer). Click for Light."],
+  ["light", "☀", "Theme: Light. Click for Dark."], ["dark", "☾", "Theme: Dark. Click for Auto."]];
+function currentTheme() { const t = localStorage.getItem("mc.theme"); return t === "light" || t === "dark" ? t : "auto"; }
+function drawTheme() {
+  const [, icon, tip] = THEMES.find((x) => x[0] === currentTheme());
+  const b = $("#theme"); b.textContent = icon; b.title = tip; b.setAttribute("aria-label", tip);
+}
+$("#theme").onclick = () => {
+  const next = THEMES[(THEMES.findIndex((x) => x[0] === currentTheme()) + 1) % THEMES.length][0];
+  if (next === "auto") { localStorage.removeItem("mc.theme"); document.documentElement.removeAttribute("data-theme"); }
+  else { localStorage.setItem("mc.theme", next); document.documentElement.setAttribute("data-theme", next); }
+  drawTheme(); toast(`Theme: ${next === "auto" ? "Auto (follows this computer)" : next[0].toUpperCase() + next.slice(1)}`, 1500);
+};
+drawTheme();
 
 (async function init() {
   try { S.session = await (await fetch("/api/session", { cache: "no-store" })).json(); } catch { S.session = {}; }

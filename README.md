@@ -119,6 +119,29 @@ If the feed won't connect, Status says why in plain words:
 - the server name can't be looked up, the port refused or didn't answer;
 - https failed.
 
+**Diagnose a stream.** **Diagnose stream** on Input & cues (or **Diagnose** next
+to a feed error on Status) checks each URL from the marketcast server, step by
+step, and says where it stops and what to do:
+
+1. **URL** — http(s)://, port, mount.
+2. **Address** — name lookup. It also tells a private address (LAN or VPN only)
+   from a public one.
+3. **Route** — whether a Docker network overlaps the address.
+4. **Connect** — on a timeout, it probes other ports to tell "machine
+   unreachable" from "port blocked".
+5. **Secure** — the https certificate.
+6. **Request** — sign-in, redirects, the server's headers. It spots a web page,
+   a playlist (.m3u/.pls) or HLS (.m3u8) given instead of the stream.
+7. **Audio** — a few seconds of data: rate vs bitrate, and metadata.
+8. **Decode** — ffmpeg decodes what arrived.
+
+It uses the URLs, username and password as typed, saved or not. From the
+container's console (Portainer → Container → Console):
+
+```sh
+python -m marketcast.diagnose http://server:8000/mount [username password]
+```
+
 **Livewire.**
 - marketcast receives the multicast RTP stream itself (L24 or L16, 48 kHz),
   with no ffmpeg in the input path. A Livewire channel number is converted to
@@ -309,7 +332,9 @@ networks:
 
 ## Web UI
 
-Open `http://<host>:8080/` in a browser. Tabs:
+Open `http://<host>:8080/` in a browser. The ◐ / ☀ / ☾ button at the top
+switches the theme: Auto (follows the computer), Light or Dark. It's remembered
+in each browser. Tabs:
 
 | Tab | What you do there | Takes effect |
 |---|---|---|
@@ -506,6 +531,7 @@ the audio stopped.
 | `GET /status` | (viewer) everything: source, buffer, cache, each market's mode / now playing / recent events / encoder |
 | `GET /health` | 200 or 503 with reasons (Docker healthcheck uses it) |
 | `GET /api/inspector?network=<id>` | The Icecast feed's recent metadata changes, what each one cued, the ICY stream headers and the patterns in effect. Viewer role. |
+| `POST /api/diagnose` | `{"network":"<id>"}` (its saved URLs) or `{"urls":[...],"username":"...","password":"..."}`: a step-by-step check of each stream (see "Diagnose a stream"). Editor role. |
 | `POST /api/triggers/test` | `{"rules":[{"match":"TOH ID","action":"legal_id"}],"samples":[{"StreamTitle":"..."}]}`: what each sample would cue, without cueing anything. Viewer role. |
 | `POST /api/cue` | `{"action":"break_start","markets":["kabc"],"duration":60}`. Manual or external cues; `markets` omitted = all markets of every network, or add `"network":"<id>"` for one network's markets. Operator role. |
 | `GET /api/session` | who is signed in, their role, whether first-run setup is needed |

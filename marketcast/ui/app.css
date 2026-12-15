@@ -4,11 +4,17 @@
   --break: #c2410c; --overlay: #7c3aed; --chip: #eef1f5; --input: #fff;
   --c0: #2563eb; --c1: #059669; --c2: #d97706; --c3: #db2777; --c4: #7c3aed; --c5: #0891b2;
   font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color-scheme: light dark;
 }
+/* Dark: when the computer is set to dark (theme Auto), or chosen with the theme button. */
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #0f1217; --panel: #171b22; --ink: #e6e9ee; --muted: #8b95a5; --line: #2a303a;
+  :root:not([data-theme="light"]) { --bg: #0f1217; --panel: #171b22; --ink: #e6e9ee; --muted: #8b95a5; --line: #2a303a;
     --chip: #222832; --input: #11151b; --accent: #3b82f6; }
 }
+:root[data-theme="dark"] { --bg: #0f1217; --panel: #171b22; --ink: #e6e9ee; --muted: #8b95a5; --line: #2a303a;
+  --chip: #222832; --input: #11151b; --accent: #3b82f6; color-scheme: dark; }
+:root[data-theme="light"] { color-scheme: light; }
+.themebtn { font-size: 15px; line-height: 1; padding: 6px 9px; }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); }
 a { color: var(--accent); }
@@ -143,3 +149,20 @@ table.insp td.insp-diff { background: rgba(255, 190, 60, .10); }
 .badge.cue-liner { background: #2b6a8a; color: #fff; }
 .badge.cue-break_start, .badge.cue-break_toggle { background: #8a4b2b; color: #fff; }
 .badge.cue-break_end { background: #2b7a4b; color: #fff; }
+
+/* stream diagnosis */
+.diagbar { display: flex; align-items: center; gap: 12px; margin-top: 10px; flex-basis: 100%; }
+.diagbar button { white-space: nowrap; }
+.diag-out { flex-basis: 100%; }
+.diag { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-top: 12px; background: var(--bg); }
+.diag-fail { border-color: var(--bad); }
+.diag-warn { border-color: var(--warn); }
+.diag-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.diag-badge { font-weight: 700; font-size: 12px; padding: 2px 8px; border-radius: 999px; color: #fff; }
+.diag-badge.ok { background: var(--ok); } .diag-badge.warn { background: var(--warn); } .diag-badge.fail { background: var(--bad); }
+.diag-sum { margin: 8px 0 4px; font-weight: 600; }
+.diag-steps { list-style: none; padding: 0; margin: 6px 0 0; }
+.diag-steps li { display: flex; gap: 10px; padding: 5px 0; border-top: 1px solid var(--line); }
+.diag-steps .di { flex: 0 0 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; color: #fff; background: var(--muted); }
+.diag-steps li.st-ok .di { background: var(--ok); } .diag-steps li.st-warn .di { background: var(--warn); } .diag-steps li.st-fail .di { background: var(--bad); }
+.diag-steps .hint { color: var(--muted); font-size: 13px; margin-top: 2px; }

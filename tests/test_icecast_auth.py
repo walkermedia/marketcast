@@ -106,3 +106,73 @@ def test_unknown_host_and_closed_port_are_explained():
         connect(source(), "http://no-such-host.invalid/live")
     with pytest.raises(StreamError, match="refused the connection|no answer"):
         connect(source(), f"http://127.0.0.1:{free_port()}/live")
+
+
+# ------------------------------------------------------------------ stream diagnosis
+from marketcast.diagnose import diagnose_stream  # noqa: E402
+
+
+def steps(rep):
+    return {s["step"]: s["status"] for s in rep["steps"]}
+
+
+def test_diagnose_good_stream_with_sign_in(locked_server):
+    rep = diagnose_stream(f"http://127.0.0.1:{locked_server}/channelq", "listener", PASSWORD, listen_s=1.5)
+    st = steps(rep)
+    assert st["Connect"] == "ok" and st["Request"] == "ok" and st["Audio"] == "ok"
+    assert "Decode" in st          # the fake loops zero bytes, so decoding fails or ffmpeg is missing: either way reported
+    assert PASSWORD not in str(rep)
+
+
+def test_diagnose_explains_sign_in_problems(locked_server):
+    rep = diagnose_stream(f"http://127.0.0.1:{locked_server}/channelq", listen_s=1)
+    assert rep["result"] == "fail" and "wants a username and password" in rep["summary"]
+    rep = diagnose_stream(f"http://127.0.0.1:{locked_server}/channelq", "listener", "nope", listen_s=1)
+    assert "refused the username/password" in rep["summary"] and "nope" not in str(rep)
+
+
+def test_diagnose_url_and_port_problems():
+    rep = diagnose_stream("172.16.68.72:3030/stream")
+    assert rep["result"] == "fail" and "http://172.16.68.72:3030/stream" in rep["steps"][0]["hint"]
+    rep = diagnose_stream(f"http://127.0.0.1:{free_port()}/x")
+    assert "refused port" in rep["summary"]
+    rep = diagnose_stream("http://no-such-host.invalid/live")
+    assert "can't be looked up" in rep["summary"]
+
+
+@pytest.fixture
+def odd_server():
+    """A web server that answers like a misconfigured stream URL would."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            pages = {"/": ("text/html", b"<html>Icecast Status</html>"),
+                     "/listen.pls": ("audio/x-scpls", b"[playlist]\nFile1=http://stream.example.com:8000/live\n"),
+                     "/live.m3u8": ("application/vnd.apple.mpegurl", b"#EXTM3U\n")}
+            if self.path not in pages:
+                self.send_response(404)
+                self.end_headers()
+                return
+            ctype, body = pages[self.path]
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+
+
+def test_diagnose_spots_pages_playlists_hls_and_404(odd_server):
+    assert "web page" in diagnose_stream(odd_server + "/")["summary"]
+    rep = diagnose_stream(odd_server + "/listen.pls")
+    assert "playlist" in rep["summary"] and "stream.example.com:8000/live" in rep["summary"]
+    assert "HLS" in diagnose_stream(odd_server + "/live.m3u8")["summary"]
+    assert "404" in diagnose_stream(odd_server + "/nope")["summary"]
