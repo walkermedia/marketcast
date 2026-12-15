@@ -384,3 +384,57 @@ def test_log_songs_found_after_files_arrive(station, tmp_path):
         assert late["song_id"] and late["category"] == "Power"
     finally:
         os.remove(os.path.join(lib.root, "Power", "55555 Late Artist - Late Song.mp3"))
+
+
+def test_upload_saves_analyses_and_guards(station, tmp_path):
+    import io
+    db, lib, logs, sch = station
+    src = str(tmp_path / "src" / "20001 New Artist - Fresh Song.mp3")
+    tone(src, 520, 6, title="Fresh Song", artist="New Artist")
+    data = open(src, "rb").read()
+    made = []
+    try:
+        r = lib.save_upload("New Music", "../../20001 New Artist - Fresh Song.mp3", io.BytesIO(data), len(data))
+        made.append(os.path.join(lib.root, "New Music"))
+        assert r["path"] == "New Music/20001 New Artist - Fresh Song.mp3" and not r["replaced"]
+        song = lib.get(r["id"])
+        assert song["title"] == "Fresh Song" and song["category"] == "New Music" and song["ext_id"] == "20001"
+        assert song["analyzed"] and song["segue"] and abs(song["duration"] - 6) < 0.2
+        assert db.one("SELECT kind FROM categories WHERE name = 'New Music'")["kind"] == "music"
+        assert not [n for n in os.listdir(made[0]) if n.startswith(".upload-")]
+        with pytest.raises(FileExistsError):
+            lib.save_upload("New Music", "20001 New Artist - Fresh Song.mp3", io.BytesIO(data), len(data))
+        assert lib.save_upload("New Music", "20001 New Artist - Fresh Song.mp3", io.BytesIO(data), len(data),
+                               replace=True)["replaced"]
+        with pytest.raises(ValueError, match="not an audio file"):
+            lib.save_upload("New Music", "notes.txt", io.BytesIO(b"x"), 1)
+        with pytest.raises(ValueError, match="couldn't be read"):
+            lib.save_upload("New Music", "broken.mp3", io.BytesIO(b"not audio" * 100), 900)
+        assert not os.path.exists(os.path.join(made[0], "broken.mp3"))
+        assert not db.one("SELECT id FROM songs WHERE path = 'New Music/broken.mp3'")
+        with pytest.raises(ValueError, match="part-way"):
+            lib.save_upload("New Music", "short.mp3", io.BytesIO(data[:100]), len(data))
+        assert not [n for n in os.listdir(made[0]) if n.startswith(".upload-") or n == "short.mp3"]
+        with pytest.raises(ValueError):
+            lib.save_upload("..", "x.mp3", io.BytesIO(data), len(data))
+    finally:
+        import shutil
+        for d in made:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def test_runs_as_music_folder_owner(monkeypatch):
+    from onair import __main__ as m
+    st = type("S", (), {})
+    def fake_stat(uid, gid):
+        s = st(); s.st_uid, s.st_gid = uid, gid
+        return lambda p: s
+    monkeypatch.delenv("ONAIR_UID", raising=False); monkeypatch.delenv("ONAIR_GID", raising=False)
+    monkeypatch.setattr(m.os, "stat", fake_stat(1000, 1000))
+    assert m._run_as("/music") == (1000, 1000, False)        # a person's folder: run as them
+    monkeypatch.setattr(m.os, "stat", fake_stat(0, 0))
+    assert m._run_as("/music") == (10001, 10001, True)       # root's folder: take it over
+    monkeypatch.setenv("ONAIR_UID", "1234")
+    assert m._run_as("/music") == (1234, 1234, True)
+    monkeypatch.setattr(m.os, "stat", fake_stat(1000, 50))
+    assert m._run_as("/music") == (1234, 1234, False)

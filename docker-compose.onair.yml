@@ -2,12 +2,14 @@
 # Stacks → Add stack → Repository, same repo, "Compose path" = docker-compose.onair.yml.
 #
 # Environment variables (Portainer: the stack's "Environment variables"):
-#   ONAIR_MUSIC   music library on the host      (default /srv/onair/music; read-only)
+#   ONAIR_MUSIC   music library on the host      (default /srv/onair/music; uploads are saved here)
 #   ONAIR_LOGS    GSelector log drop folder      (default /srv/onair/logs)
 #   ONAIR_DATA    database, accounts, play history (default /srv/onair/data; back it up)
 #   ONAIR_HTTP_PORT  web UI port on the server   (default 8090; must not clash with marketcast)
 #   TZ            station time zone              (default America/New_York; also settable in the UI)
 #   API_TOKEN     optional key for scripts (Authorization: Bearer ...)
+#   ONAIR_UID     user id onair runs as. Default: the owner of the music folder (so files you copy
+#                 in and files uploaded in the browser have one owner), or 10001 if root owns it.
 #
 # Livewire is multicast on the plant network, so this stack uses host networking: the
 # container sends from the server's own interfaces. Pick the Livewire NIC's address in
@@ -27,8 +29,9 @@ services:
       ONAIR_HTTP_PORT: ${ONAIR_HTTP_PORT:-8090}
       TZ: ${TZ:-America/New_York}
       API_TOKEN: ${API_TOKEN:-}
+      ONAIR_UID: ${ONAIR_UID:-}
     volumes:
-      - ${ONAIR_MUSIC:-/srv/onair/music}:/music:ro
+      - ${ONAIR_MUSIC:-/srv/onair/music}:/music
       - ${ONAIR_LOGS:-/srv/onair/logs}:/logs
       - ${ONAIR_DATA:-/srv/onair/data}:/data
     # Steady audio timing: a little CPU headroom and no memory pressure.

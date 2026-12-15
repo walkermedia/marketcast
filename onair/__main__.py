@@ -10,23 +10,48 @@ import signal
 import sys
 
 
+def _run_as(music: str) -> tuple[int, int, bool]:
+    """Who to run as: ONAIR_UID/ONAIR_GID if set; otherwise the owner of the music folder (so files
+    copied in by that person and files uploaded in the browser share one owner); otherwise 10001.
+    The third value says whether the music folder should be taken over (it belongs to root)."""
+    env_uid, env_gid = os.environ.get("ONAIR_UID", "").strip(), os.environ.get("ONAIR_GID", "").strip()
+    try:
+        s = os.stat(music)
+        owner = (s.st_uid, s.st_gid) if s.st_uid != 0 else None
+    except OSError:
+        owner = None
+    if env_uid:
+        uid = int(env_uid)
+        return uid, int(env_gid or uid), owner is None
+    if owner:
+        return owner[0], int(env_gid or owner[1]), False
+    return 10001, int(env_gid or 10001), True
+
+
 def _drop_root() -> None:
     """In the container: own the data and logs folders, then stop being root (as marketcast does).
-    The music folder is only read, and its owner is never changed: it just has to be readable."""
+    The music folder is left alone if a person owns it (onair runs as them); a root-owned one,
+    as Docker or sudo mkdir make it, is taken over so uploads can be saved there."""
     if not hasattr(os, "geteuid") or os.geteuid() != 0 or os.environ.get("ONAIR_STAY_ROOT"):
         return
     from marketcast.privs import _take
-    uid = int(os.environ.get("ONAIR_UID", "10001"))
-    gid = int(os.environ.get("ONAIR_GID", str(uid)))
+    music = os.environ.get("MUSIC_DIR", "/music")
+    uid, gid, take_music = _run_as(music)
     log = logging.getLogger("onair")
-    for path, always in ((os.environ.get("DATA_DIR", "/data"), True), (os.environ.get("LOGS_DIR", "/logs"), False)):
+    log.info("running as uid %d gid %d", uid, gid)
+    dirs = [(os.environ.get("DATA_DIR", "/data"), True), (os.environ.get("LOGS_DIR", "/logs"), False)]
+    if take_music:
+        dirs.append((music, False))
+    for path, always in dirs:
         if not os.path.isdir(path):
             continue
         changed, failed = _take(path, uid, gid, always)
         if changed:
             log.warning("took ownership of %d item(s) in %s for uid %d", changed, path, uid)
         if failed:
-            log.error("couldn't change the owner of %d item(s) in %s", failed, path)
+            log.log(logging.WARNING if path == music else logging.ERROR,
+                    "couldn't change the owner of %d item(s) in %s%s", failed, path,
+                    " (mounted read-only? uploads need it writable)" if path == music else "")
     os.setgroups([])
     os.setgid(gid)
     os.setuid(uid)

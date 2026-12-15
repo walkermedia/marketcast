@@ -14,8 +14,8 @@ COPY onair ./onair
 
 RUN groupadd -r -g 10001 onair && useradd -r -u 10001 -g 10001 onair && mkdir -p /music /data /logs \
  && chown onair:onair /data /logs
-# Starts as root only long enough to take ownership of /data and /logs, then runs as
-# uid 10001 (ONAIR_UID). /music is only read and its owner is never changed.
+# Starts as root only long enough to take ownership of /data and /logs, then runs as the
+# owner of /music (or ONAIR_UID, or 10001 if root owns /music), so uploads can be saved there.
 
 ENV PYTHONUNBUFFERED=1 MUSIC_DIR=/music DATA_DIR=/data LOGS_DIR=/logs ONAIR_HTTP_PORT=8090
 EXPOSE 8090

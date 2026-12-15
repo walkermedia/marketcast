@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -261,6 +262,82 @@ class Library:
         cols = ", ".join(fields)
         return self.db.x(f"INSERT INTO songs ({cols}) VALUES ({', '.join('?' * len(fields))})",
                          tuple(fields.values()))
+
+    # ------------------------------------------------------------ uploads
+    MAX_UPLOAD = 2 * 1024 ** 3
+
+    @staticmethod
+    def clean_name(name: str, what: str) -> str:
+        """A single safe path component: no folders, no control or Windows-reserved characters."""
+        name = re.sub(r'[\x00-\x1f<>:"|?*]', "_", (name or "").replace("\\", "/").split("/")[-1]).strip().strip(".")
+        if not name or name in (".", ".."):
+            raise ValueError(f"the {what} name is empty or not allowed")
+        return name[:180]
+
+    def upload_info(self) -> dict:
+        ok = os.path.isdir(self.root) and os.access(self.root, os.W_OK)
+        info = {"writable": ok, "max_bytes": self.MAX_UPLOAD, "extensions": sorted(AUDIO_EXT)}
+        if not ok:
+            uid = os.geteuid() if hasattr(os, "geteuid") else None
+            info["error"] = (f"onair (user id {uid}) can't write to the music folder. On the server, give that user the "
+                             f"folder, e.g. sudo chown -R {uid}:{uid} <music folder>, or set ONAIR_UID in the stack to the "
+                             "folder's owner, and make sure the stack doesn't mount it read-only (:ro).")
+        return info
+
+    def save_upload(self, category: str, filename: str, src, length: int, replace: bool = False) -> dict:
+        """Stream `length` bytes from `src` into <music>/<category>/<filename>, then add and analyse it."""
+        cat = self.clean_name(category, "category")
+        name = self.clean_name(filename, "file")
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in AUDIO_EXT:
+            raise ValueError(f"{name}: not an audio file onair plays ({', '.join(sorted(AUDIO_EXT))})")
+        if not 0 < length <= self.MAX_UPLOAD:
+            raise ValueError(f"{name}: files must be between 1 byte and {self.MAX_UPLOAD // 1024 ** 3} GB")
+        folder = self.abspath(cat)
+        rel = f"{cat}/{name}"
+        full = self.abspath(rel)
+        existed = os.path.exists(full)
+        if existed and not replace:
+            raise FileExistsError(f"{rel} is already in the library")
+        if not os.access(self.root, os.W_OK) or (os.path.isdir(folder) and not os.access(folder, os.W_OK)):
+            raise PermissionError(self.upload_info().get("error") or f"can't write to {cat}")
+        os.makedirs(folder, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".upload-", suffix=".part", dir=folder)
+        try:
+            left = length
+            with os.fdopen(fd, "wb") as f:
+                while left:
+                    chunk = src.read(min(left, 1 << 20))
+                    if not chunk:
+                        raise ValueError(f"{name}: the upload stopped part-way")
+                    f.write(chunk)
+                    left -= len(chunk)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, full)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        try:
+            sid = self.add_or_update(rel)
+        except sqlite3.IntegrityError:      # a library scan added it at the same moment
+            sid = self.add_or_update(rel)
+        song = self.get(sid)
+        if song and song["error"] and not existed:
+            os.remove(full)
+            self.db.x("DELETE FROM songs WHERE id = ?", (sid,))
+            log.warning("library: rejected upload %s: %s", rel, song["error"])
+            raise ValueError(f"{name}: couldn't be read as audio (damaged, or not really an audio file)")
+        if self.on_change:
+            try:
+                self.on_change()
+            except Exception:  # noqa: BLE001
+                log.exception("after-upload update failed")
+        log.info("library: %s %s", "replaced" if existed else "uploaded", rel)
+        return {"id": sid, "path": rel, "replaced": existed, "title": song["title"], "artist": song["artist"],
+                "category": song["category"], "duration": song["duration"]}
 
     def ensure_category(self, name: str) -> None:
         if not name:

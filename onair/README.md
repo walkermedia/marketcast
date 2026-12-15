@@ -109,6 +109,24 @@ The Scheduler tab is used for any day without a GSelector log.
 
 Tomorrow is scheduled from 8 pm each evening. The Log tab can also schedule any day by hand.
 
+## Adding music
+
+- **In the browser:** go to Library → **Upload…**.
+  - Drop songs, or whole folders, onto the sheet, or use *Choose files…* / *Choose a folder…*.
+  - Files go into the category you pick.
+  - With *Dropped folders set the category* ticked, a dropped folder named `Power` goes into
+    Power. A folder that only holds other folders (e.g. your whole `Music` folder) uses those
+    folders' names instead.
+  - Each song is analysed as it arrives, so it can be scheduled straight away.
+  - A file that's already there is skipped unless *Replace* is ticked.
+  - Uploading needs the editor role.
+- **On the server:** copy files into the music folder over SFTP or a share. They are picked up
+  within 10 minutes, or straight away with *Rescan folder*.
+- **Permissions:** onair runs as the owner of the music folder, so files you copy in and
+  files uploaded in the browser have the same owner.
+  - If root owns the folder, onair takes it over and runs as uid 10001.
+  - Set `ONAIR_UID` in the stack to choose the user yourself.
+
 ## Users
 
 Users have the same roles as in marketcast:

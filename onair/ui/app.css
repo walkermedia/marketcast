@@ -246,3 +246,17 @@ legend + * { clear: both; }
 .me { white-space: nowrap; }
 details summary { cursor: pointer; color: var(--accent); font-size: 13px; margin: 6px 0; }
 .mkl { color: var(--ink); } .mkl::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--c); }
+/* upload sheet */
+.drop { border: 2px dashed var(--line); border-radius: 14px; padding: 30px 20px; text-align: center; background: var(--fill2); transition: background .15s, border-color .15s; }
+.drop.over { border-color: var(--accent); background: var(--sel); }
+.drop .big { font-size: 17px; font-weight: 600; margin-bottom: 4px; }
+.uplist { max-height: 320px; overflow: auto; border-radius: 10px; background: var(--fill2); padding: 4px 12px; }
+.uprow { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, .8fr) minmax(0, 1.2fr) 90px; gap: 10px; align-items: center; padding: 6px 0; border-bottom: .5px solid var(--line2); font-size: 13px; }
+.uprow:last-child { border-bottom: 0; }
+.uprow .n, .uprow .s, .uprow .c { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.uprow .c { color: var(--muted); }
+.upbar { height: 4px; border-radius: 2px; background: var(--fill); overflow: hidden; }
+.upbar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+.uprow.done .s { color: var(--ok-ink); } .uprow.done .upbar i { width: 100% !important; background: var(--ok); }
+.uprow.failed .s { color: var(--bad-ink); } .uprow.failed .upbar i { background: var(--bad); }
+.uprow.exists .s { color: var(--warn-ink); } .uprow.exists .upbar i { width: 100% !important; background: var(--warn); }

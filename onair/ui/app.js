@@ -514,10 +514,124 @@ VIEWS.library = () => {
   return h("div", {}, h("h1", {}, "Library"),
     h("p", { class: "sub" }, "Songs found in the music folder. The top-level folder a file is in becomes its category (you can move songs between categories here). Segue markers are found automatically; click a song to check or adjust them."),
     h("div", { class: "panel" }, h("div", { class: "row" }, q, cat,
-      ed ? h("button", { class: "right", onclick: async () => { if (await post("/api/library/rescan", {}, "Rescanning the music folder…")) setTimeout(load, 1500); } }, "Rescan folder") : null),
+      ed ? h("button", { class: "right", onclick: async () => { if (await post("/api/library/rescan", {}, "Rescanning the music folder…")) setTimeout(load, 1500); } }, "Rescan folder") : null,
+      ed ? h("button", { class: "primary", onclick: uploadDialog }, "Upload…") : null),
       h("div", { style: "margin-top:8px" }, stats), ed ? h("div", { style: "margin-top:8px" }, bulk) : null),
     h("div", { class: "panel flush" }, h("table", {}, h("thead", {}, h("tr", {}, [ed ? "" : null, "Title", "Artist", "Category", "ID", "Length", "Intro", "Segue"].filter((x) => x !== null).map((x) => h("th", { class: ["Length", "Intro", "Segue"].includes(x) ? "num" : "" }, x)))), tb), h("div", { style: "padding:8px 14px" }, pager)));
 };
+
+// ------------------------------------------------------------------ upload
+function fmtBytes(n) { return n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : n >= 1e6 ? (n / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1e3)) + " KB"; }
+async function uploadDialog() {
+  const [ir, cr] = await Promise.all([api("/api/library/upload_info"), api("/api/categories")]);
+  const info = ir.data || {}; const cats = cr.ok ? cr.data.categories : [];
+  const exts = new Set(info.extensions || []);
+  const isAudio = (n) => exts.has(n.slice(n.lastIndexOf(".")).toLowerCase());
+  const files = []; let skipped = 0, running = false, closed = false;
+  // where each file goes: a dropped folder's name, or (if it only holds folders) its subfolders' names
+  const catSel = h("select", { onchange: () => { newCat.classList.toggle("hidden", catSel.value !== "__new"); refresh(); } },
+    cats.map((c) => h("option", { value: c.name, selected: c.name === S.lib.category }, c.name)), h("option", { value: "__new" }, "New category…"));
+  const newCat = h("input", { class: "hidden", placeholder: "Category name", oninput: () => refresh() });
+  if (!cats.length) { catSel.value = "__new"; newCat.classList.remove("hidden"); }
+  const useFolders = h("input", { type: "checkbox", checked: true, onchange: () => refresh() });
+  const replace = h("input", { type: "checkbox", onchange: () => refresh() });
+  const chosen = () => (catSel.value === "__new" ? newCat.value.trim() : catSel.value);
+  const catFor = (f) => (useFolders.checked && f.folderCat) || chosen();
+  const list = h("div", { class: "uplist" });
+  const summary = h("div", { class: "small muted" });
+  const go = h("button", { class: "primary", disabled: true, onclick: () => start() }, "Upload");
+  function folderCats() {
+    const tops = {};
+    for (const f of files) if (f.parts.length) (tops[f.parts[0]] ||= []).push(f);
+    for (const group of Object.values(tops)) {
+      const direct = group.some((f) => f.parts.length === 1);
+      for (const f of group) f.folderCat = direct ? f.parts[0] : (f.parts[1] || f.parts[0]);
+    }
+  }
+  function addFile(file, parts) {
+    if (!isAudio(file.name)) { skipped++; return; }
+    const f = { file, parts, state: "waiting" };
+    f.bar = h("div", { class: "upbar" }, h("i"));
+    f.status = h("span", { class: "s muted" }, fmtBytes(file.size));
+    f.cat = h("span", { class: "c" });
+    f.row = h("div", { class: "uprow" }, h("span", { class: "n", title: [...parts, file.name].join("/") }, file.name), f.cat, f.status, f.bar);
+    files.push(f);
+  }
+  function refresh() {
+    folderCats();
+    for (const f of files) f.cat.textContent = catFor(f) || "— pick a category";
+    list.replaceChildren(...files.map((f) => f.row));
+    list.classList.toggle("hidden", !files.length);
+    const total = files.reduce((a, f) => a + f.file.size, 0);
+    summary.textContent = (files.length ? `${files.length} file${files.length === 1 ? "" : "s"} · ${fmtBytes(total)}` : "") +
+      (skipped ? `${files.length ? " · " : ""}${skipped} skipped (not audio)` : "");
+    go.disabled = running || !files.some((f) => f.state === "waiting" || f.state === "failed" || (replace.checked && f.state === "exists")) || files.some((f) => !catFor(f)) || !info.writable;
+    go.textContent = running ? "Uploading…" : files.some((f) => f.state === "failed") && !files.some((f) => f.state === "waiting") ? "Retry failed" : "Upload";
+  }
+  async function walk(entry, parts) {
+    if (entry.isFile) { try { addFile(await new Promise((res, rej) => entry.file(res, rej)), parts); } catch { skipped++; } return; }
+    if (!entry.isDirectory) return;
+    const reader = entry.createReader(); let batch;
+    do { batch = await new Promise((res, rej) => reader.readEntries(res, rej)); for (const e of batch) await walk(e, [...parts, entry.name]); } while (batch.length);
+  }
+  const pick = h("input", { type: "file", multiple: true, class: "hidden", onchange: () => { for (const f of pick.files) addFile(f, []); pick.value = ""; refresh(); } });
+  const pickDir = h("input", { type: "file", multiple: true, webkitdirectory: true, class: "hidden",
+    onchange: () => { for (const f of pickDir.files) addFile(f, f.webkitRelativePath.split("/").slice(0, -1)); pickDir.value = ""; refresh(); } });
+  const drop = h("div", { class: "drop",
+    ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); }, ondragleave: () => drop.classList.remove("over"),
+    ondrop: async (e) => {
+      e.preventDefault(); drop.classList.remove("over");
+      const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+      if (entries.length) for (const en of entries) await walk(en, []);
+      else for (const f of e.dataTransfer.files) addFile(f, []);
+      refresh();
+    } },
+    h("div", { class: "big" }, "Drop songs or folders here"),
+    h("div", { class: "small muted" }, "MP3, WAV, FLAC, AAC/M4A, OGG and more · up to ", Math.round((info.max_bytes || 2 ** 31) / 2 ** 30), " GB each"),
+    h("div", { class: "row", style: "justify-content:center;margin-top:10px" },
+      h("button", { onclick: () => pick.click() }, "Choose files…"), h("button", { onclick: () => pickDir.click() }, "Choose a folder…")), pick, pickDir);
+  async function send(f) {
+    const cat = catFor(f);
+    f.state = "sending"; f.row.className = "uprow sending"; f.status.textContent = "uploading"; f.bar.firstChild.style.width = "0%";
+    const r = await new Promise((resolve) => {
+      const x = new XMLHttpRequest(); f.xhr = x;
+      x.open("POST", `/api/library/upload?category=${encodeURIComponent(cat)}&name=${encodeURIComponent(f.file.name)}${replace.checked ? "&replace=1" : ""}`);
+      x.setRequestHeader("X-Requested-With", "onair"); x.setRequestHeader("Content-Type", "application/octet-stream");
+      x.upload.onprogress = (e) => { if (e.lengthComputable) { f.bar.firstChild.style.width = (100 * e.loaded / e.total).toFixed(1) + "%"; if (e.loaded >= e.total) f.status.textContent = "analysing"; } };
+      x.onload = () => { let d = {}; try { d = JSON.parse(x.responseText); } catch { /* not json */ } resolve({ status: x.status, data: d }); };
+      x.onerror = () => resolve({ status: 0, data: { error: "connection lost" } });
+      x.onabort = () => resolve({ status: -1, data: { error: "cancelled" } });
+      x.send(f.file);
+    });
+    if (r.status === 401) { await signIn(); return send(f); }
+    const ok = r.status === 200;
+    f.state = ok ? "done" : r.status === 409 ? "exists" : "failed";
+    f.row.className = "uprow " + f.state;
+    f.status.textContent = ok ? `${r.data.replaced ? "replaced" : "added"} · ${fmtLen(r.data.duration)}` : r.status === 409 ? "already in the library" : (r.data.error || `failed (${r.status})`);
+    f.status.title = f.status.textContent;
+  }
+  async function start() {
+    running = true; refresh();
+    const queue = files.filter((f) => f.state === "waiting" || f.state === "failed" || (replace.checked && f.state === "exists"));
+    const worker = async () => { while (queue.length && !closed) await send(queue.shift()); };
+    await Promise.all([worker(), worker()]);
+    running = false; refresh();
+    if (closed) return;
+    const n = (s) => files.filter((f) => f.state === s).length;
+    toast(`${n("done")} uploaded` + (n("exists") ? ` · ${n("exists")} already there (tick Replace to overwrite)` : "") + (n("failed") ? ` · ${n("failed")} failed` : ""), 7000);
+  }
+  refresh();
+  const body = h("div", {},
+    info.writable ? null : h("div", { class: "note" }, info.error || "onair can't write to the music folder."),
+    h("div", { class: "row", style: "margin-bottom:12px" }, field("Category", h("div", { class: "row", style: "gap:6px;align-items:center" }, catSel, newCat)),
+      h("label", { class: "chk", title: "A dropped folder named Power goes into Power. A folder that only holds folders uses those folders' names." }, useFolders, "Dropped folders set the category"),
+      h("label", { class: "chk" }, replace, "Replace files that are already there")),
+    drop, h("div", { class: "row", style: "margin:12px 0 8px;align-items:center;justify-content:space-between" }, summary, go), list);
+  await modal("Upload to the library", body, [{ label: "Close", value: 0, cls: "ghost" }], true);
+  closed = true;
+  for (const f of files) if (f.state === "sending") f.xhr?.abort();
+  if (files.some((f) => f.state === "done") && S.tab === "library") render();
+}
 
 const MK = [["cue_in", "Cue in", "#34c759"], ["intro", "Intro (vocal starts)", "#007aff"], ["segue", "Segue (next starts)", "#ff9500"], ["cue_out", "Cue out", "#ff3b30"]];
 async function songEditor(id) {

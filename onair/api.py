@@ -23,6 +23,8 @@ POST /api/log/import?day=&dry_run=1   raw GSelector log file as the body        
 POST /api/log/generate            {"day"}  schedule a day from the categories          (editor)
 POST /api/log/clear               {"day"}  empty a day's waiting items                 (editor)
 POST /api/song/update | reanalyze, /api/library/rescan | bulk                        (editor)
+POST /api/library/upload?category=&name=&replace=1   raw audio file as the body       (editor)
+GET  /api/library/upload_info   can onair write to the music folder?
 POST /api/categories/save | delete, /api/clocks/save | delete, /api/grid/save        (editor)
 POST /api/settings                {"settings": {...}}                                  (editor)
 Cookie-authenticated POSTs must carry X-Requested-With: onair (CSRF).
@@ -207,6 +209,8 @@ def make_handler(st, users: UserStore, token: str | None):
             if path == "/api/days":
                 return self._json(200, {"days": st.logs.days(q.get("start") or None, int(q.get("n", 14))),
                                         "today": st.logs.today()})
+            if path == "/api/library/upload_info":
+                return self._json(200, st.library.upload_info())
             if path == "/api/library":
                 return self._json(200, {**st.library.search(q.get("q", ""), q.get("category") or None,
                                                             max(1, min(500, int(q.get("limit", 100)))),
@@ -373,6 +377,8 @@ def make_handler(st, users: UserStore, token: str | None):
             try:
                 if path == "/api/log/import":
                     return self._import() if self._need("editor") else None
+                if path == "/api/library/upload":
+                    return self._upload() if self._need("editor") else self._drain()
                 body = self._body()
                 if path in ("/api/login", "/api/logout", "/api/setup", "/api/password", "/api/users"):
                     return self._account(path, body)
@@ -535,6 +541,44 @@ def make_handler(st, users: UserStore, token: str | None):
                 log.info("play now: %s by %s", it.get("title"), self._by())
                 return self._json(200, {"ok": True})
             return self._send(404, b"not found", "text/plain")
+
+        def _drain(self, already: int = 0):
+            """Read and discard what's left of a request body we refused, so the client sees our answer."""
+            left = min(int(self.headers.get("Content-Length", "0") or 0), 4 * 1024 ** 3) - already
+            while left > 0:
+                chunk = self.rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                left -= len(chunk)
+
+        def _upload(self):
+            q = self._q()
+            if "Content-Length" not in self.headers:
+                return self._err(411, "send the file with a Content-Length")
+            length = int(self.headers["Content-Length"])
+
+            class Counted:
+                n = 0
+
+                def read(_, k):
+                    b = self.rfile.read(k)
+                    Counted.n += len(b)
+                    return b
+            try:
+                res = st.library.save_upload(q.get("category", ""), q.get("name", ""), Counted(), length,
+                                             replace=q.get("replace") in ("1", "true"))
+            except FileExistsError as e:
+                self._drain(Counted.n)
+                return self._err(409, str(e))
+            except PermissionError as e:
+                self._drain(Counted.n)
+                return self._err(403, str(e))
+            except ValueError as e:
+                if "part-way" not in str(e):
+                    self._drain(Counted.n)
+                return self._err(400, str(e))
+            log.info("upload %s by %s", res["path"], self._by())
+            return self._json(200, res)
 
         def _import(self):
             q = self._q()
