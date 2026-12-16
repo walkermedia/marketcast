@@ -387,6 +387,40 @@ def test_log_songs_found_after_files_arrive(station, tmp_path):
         os.remove(os.path.join(lib.root, "Power", "55555 Late Artist - Late Song.mp3"))
 
 
+def test_songs_from_an_older_build_get_their_cart_numbers(station):
+    """An onair from before WideOrbit cart numbers saved 'MNX3127 Mariah Carey' as the artist and no ID.
+    The files don't change, so the next scan must repair those rows itself, then find the log's songs."""
+    db, lib, logs, sch = station
+    from onair.gselector import rematch
+    rel = "Power/MNX3127 Mariah Carey - All I Want For Christmas Is You.mp3"
+    rel2 = "Power/DA1127 Hall & Oates - Jingle Bell Rock.mp3"
+    tone(os.path.join(lib.root, rel), 450, 4)              # no tags: names come from the file name
+    tone(os.path.join(lib.root, rel2), 470, 4)
+    try:
+        lib.scan()
+        db.x("UPDATE songs SET ext_id = NULL, artist = 'MNX3127 Mariah Carey' WHERE path = ?", (rel,))
+        db.x("UPDATE songs SET ext_id = NULL, artist = '', title = 'DA1127 Hall & Oates - Jingle Bell Rock' "
+             "WHERE path = ?", (rel2,))                     # what the older build stored
+        s = db.settings()["gselector"]
+        text = ("Air Time,Song ID,Title,Artist\n10:06:00,MNX3127,All I Want For Christmas Is You,Mariah Carey\n"
+                "10:10:00,DA1127,Jingle Bell Rock,Hall & Oates\n")
+        items, summ = to_items(parse(text, s), db, s)
+        assert summ["unmatched_count"] == 2
+        logs.replace_day("2026-12-28", items, "gselector", now=day_epoch("2026-12-28", 0))
+        lib.on_change = lambda: rematch(db, logs)
+        lib.scan()
+        a = db.one("SELECT * FROM songs WHERE path = ?", (rel,))
+        b = db.one("SELECT * FROM songs WHERE path = ?", (rel2,))
+        assert (a["ext_id"], a["artist"]) == ("MNX3127", "Mariah Carey")
+        assert (b["ext_id"], b["artist"], b["title"]) == ("DA1127", "Hall & Oates", "Jingle Bell Rock")
+        assert all(i["song_id"] for i in logs.items("2026-12-28") if i["type"] == "song")
+    finally:
+        lib.on_change = None
+        for r in (rel, rel2):
+            os.remove(os.path.join(lib.root, r))
+        lib.scan()
+
+
 def test_upload_saves_analyses_and_guards(station, tmp_path):
     import io
     db, lib, logs, sch = station

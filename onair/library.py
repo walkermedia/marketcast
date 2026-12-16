@@ -190,6 +190,7 @@ class Library:
                 st["missing"] += 1
             elif rel in seen and r["missing"]:
                 self.db.x("UPDATE songs SET missing = 0 WHERE id = ?", (r["id"],))
+        repaired = self._repair_names()
         todo = []
         for rel, (mtime, size) in seen.items():
             r = known.get(rel)
@@ -205,7 +206,7 @@ class Library:
             st["current"] = rel
             self.add_or_update(rel, *seen[rel], analyze=analyze)
             st["done"] += 1
-        if (st["new"] or st["changed"] or st["missing"]) and self.on_change:
+        if (st["new"] or st["changed"] or st["missing"] or repaired) and self.on_change:
             try:
                 self.on_change()
             except Exception:  # noqa: BLE001
@@ -214,6 +215,36 @@ class Library:
             log.info("library: %d files, %d new, %d changed, %d missing, %d errors",
                      st["found"], st["new"], st["changed"], st["missing"], st["errors"])
         return dict(st)
+
+    def _repair_names(self) -> int:
+        """Songs first read by an older onair, which missed cart numbers like DA1127 or MNX3127 at the front
+        of file names: read the number now, and take it off the front of an artist or title guessed from the
+        name. The files haven't changed, so the scan wouldn't read them again. Returns how many were fixed."""
+        rx = self.db.settings().get("id_from_filename") or r"^$"
+        n = 0
+        for r in self.db.q("SELECT id, path, artist, title FROM songs WHERE ext_id IS NULL OR ext_id = ''"):
+            stem = os.path.splitext(os.path.basename(r["path"]))[0]
+            m = re.match(rx, stem)
+            ext = (m.group(1) if m.groups() else m.group(0)) if m else None
+            if not ext:
+                continue
+            fields = {"ext_id": ext}
+            ga, gt = guess_from_name(stem)
+
+            def led(s):                     # "MNX3127 Mariah Carey" -> True
+                return bool(s) and s.startswith(ext) and s[len(ext):len(ext) + 1] in (" ", "_", "-", ".")
+            if led(r["artist"]) and ga:
+                fields["artist"] = ga
+            if led(r["title"]) and gt:
+                fields["title"] = gt
+                if not r["artist"] and ga:
+                    fields["artist"] = ga
+            sets = ", ".join(f"{k} = ?" for k in fields)
+            self.db.x(f"UPDATE songs SET {sets} WHERE id = ?", (*fields.values(), r["id"]))
+            n += 1
+        if n:
+            log.info("library: read cart numbers from the names of %d songs added before onair knew that format", n)
+        return n
 
     def add_or_update(self, rel: str, mtime: float | None = None, size: int | None = None,
                       analyze: bool = True) -> int:
