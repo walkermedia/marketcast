@@ -135,6 +135,7 @@ class Player:
         self._retry_at = 0.0
         self._fifo: collections.deque = collections.deque()
         self._fifo_frames = 0
+        self.processor = None            # onair.processing.Processor when processing covers everything
         self._fifo_lock = threading.Lock()
         self._fifo_cv = threading.Condition(self._fifo_lock)
         self.stop = threading.Event()
@@ -214,6 +215,12 @@ class Player:
                 log.exception("mixer error")
                 blk = np.zeros((BLOCK, 2), np.float32)
                 time.sleep(0.02)
+            proc = self.processor
+            if proc is not None:
+                try:
+                    blk = proc.process(blk)
+                except Exception:  # noqa: BLE001 - unprocessed audio beats silence
+                    log.exception("processing error")
             with self._fifo_cv:
                 self._fifo.append(blk)
                 self._fifo_frames += blk.shape[0]

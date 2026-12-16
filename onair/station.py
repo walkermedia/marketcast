@@ -12,11 +12,13 @@ from zoneinfo import ZoneInfo
 
 from .db import DB
 from .gselector import Importer, rematch
+from .icecast import IcecastOut
 from .library import Library
 from .livewire import Output
 from .logs import LogStore
 from .monitor import Monitor
 from .player import Player
+from .processing import Processor
 from .scheduler import Scheduler
 
 log = logging.getLogger("onair")
@@ -39,6 +41,7 @@ class Station:
         self.player = Player(self.db, self.logs, self.library, on_cue=self.fire_cue)
         self.monitor = Monitor()
         self.output: Output | None = None
+        self.icecast: IcecastOut | None = None
         self.stop = threading.Event()
         self.restart_requested = False
         self._day_lock = threading.Lock()
@@ -100,8 +103,43 @@ class Station:
     def start_output(self) -> None:
         cfg = dict(self.db.settings()["output"])
         cfg["name"] = self.db.settings().get("station_name")
-        self.output = Output(cfg, self.player.pull, self.monitor)
+        self.output = Output(cfg, self.player.pull, self.monitor, tap=self._tap)
         self.output.start()
+
+    def _tap(self, block) -> None:
+        ic = self.icecast
+        if ic is not None:
+            ic.feed(block)
+
+    def now_playing(self) -> str | None:
+        v = self.player.main
+        if v is None or v not in self.player.voices:
+            return None
+        it = v.item or {}
+        a, t = it.get("artist") or "", it.get("title") or ""
+        return f"{a} - {t}" if a and t else (t or a or None)
+
+    def apply_processing(self) -> None:
+        """Processing that covers everything runs in the player; stream-only runs in the Icecast output."""
+        p = self.db.settings()["processing"]
+        self.player.processor = Processor(p) if p.get("on") and p.get("apply_to") == "all" else None
+
+    def start_icecast(self) -> None:
+        s = self.db.settings()
+        c, p = s["icecast"], s["processing"]
+        if not c.get("on") or not (c.get("host") or "").strip():
+            self.icecast = None
+            return
+        stream_proc = p if p.get("on") and p.get("apply_to", "stream") == "stream" else None
+        ic = IcecastOut(c, s.get("station_name") or "", self.now_playing, stream_proc)
+        ic.start()
+        self.icecast = ic
+
+    def restart_icecast(self) -> None:
+        old, self.icecast = self.icecast, None
+        if old:
+            old.close()
+        self.start_icecast()
 
     def restart_output(self) -> None:
         old = self.output
@@ -117,11 +155,15 @@ class Station:
         threading.Thread(target=self.housekeeping, daemon=True, name="housekeeping").start()
         threading.Thread(target=self.player.run_prefetch, daemon=True, name="prefetch").start()
         threading.Thread(target=self.player.run_mixer, daemon=True, name="mixer").start()
+        self.apply_processing()
+        self.start_icecast()
         self.start_output()
         self.stop.wait()
         self.player.stop.set()
         if self.output:
             self.output.close()
+        if self.icecast:
+            self.icecast.close()
         with self.player.lock:                  # close the as-played rows cleanly
             for v in list(self.player.voices):
                 v.ended_by = "stop"
@@ -143,6 +185,16 @@ class Station:
                 or before.get("station_name") != after.get("station_name"):
             self.restart_output()
             done.append("output")
+        changed = lambda k: json.dumps(before.get(k), sort_keys=True) != json.dumps(after.get(k), sort_keys=True)  # noqa: E731
+        if changed("processing"):
+            self.apply_processing()
+            p = after["processing"]
+            if self.icecast:                    # swap the stream's processor in place: no reconnect
+                self.icecast.processor = Processor(p) if p.get("on") and p.get("apply_to") == "stream" else None
+            done.append("processing")
+        if changed("icecast") or before.get("station_name") != after.get("station_name"):
+            self.restart_icecast()
+            done.append("stream")
         if before.get("timezone") != after.get("timezone"):
             self.tz = ZoneInfo(after["timezone"])
             self.logs.tz = self.tz

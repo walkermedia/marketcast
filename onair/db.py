@@ -131,6 +131,33 @@ DEFAULT_SETTINGS = {
         "sap": False,                  # announce as an AES67 stream (SAP/SDP)
         "level_db": 0.0,
     },
+    "icecast": {                       # the program as a stream to an Icecast server (onair.icecast)
+        "on": False,
+        "host": "",                    # the Icecast server's name or address
+        "port": 8000,
+        "mount": "/onair",
+        "user": "source",
+        "password": "",
+        "tls": False,                  # https to the server
+        "format": "mp3",               # mp3 | aac | opus
+        "bitrate": 128,                # kbps
+        "name": "",                    # stream name (default: the station name)
+        "description": "",
+        "genre": "",
+        "url": "",
+        "public": False,               # list it in the server's public directory
+        "metadata": True,              # send "Artist - Title" as songs change (mp3, aac)
+    },
+    "processing": {                    # basic audio processing (onair.processing)
+        "on": False,
+        "apply_to": "stream",          # stream (Icecast only) | all (Livewire, listen-in and stream)
+        "preset": "medium",            # light | medium | heavy
+        "agc": True,                   # ride levels slowly toward the target
+        "target_db": -18.0,            # AGC target, dBFS RMS
+        "ceiling_db": -1.0,            # limiter: peaks never above this
+        "bass_db": 0.0,                # low-shelf boost/cut at 120 Hz, -6..+9 dB
+        "highpass_hz": 40,             # rumble filter (0 = off)
+    },
     "gselector": {
         "folder": "/logs",             # where GSelector drops log exports
         "pattern": "*{YYYY}{MM}{DD}*",  # file name for a day; tokens {YYYY} {YY} {MM} {DD}

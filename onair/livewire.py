@@ -150,10 +150,11 @@ class ClockFollower:
 class Output:
     """Paces playout in real time and (optionally) sends it as RTP."""
 
-    def __init__(self, cfg: dict, pull, monitor=None):
+    def __init__(self, cfg: dict, pull, monitor=None, tap=None):
         self.cfg = dict(cfg)
         self.pull = pull                    # pull(n) -> float32 (n, 2)
         self.monitor = monitor
+        self.tap = tap                      # tap(block): another consumer of the program (Icecast)
         self.stop = threading.Event()
         self.packets = 0
         self.late = 0                       # packets sent > 20 ms late (server too busy)
@@ -256,6 +257,11 @@ class Output:
                 block = block * gain
             if self.monitor:
                 self.monitor.feed(block)
+            if self.tap:
+                try:
+                    self.tap(block)
+                except Exception:  # noqa: BLE001 - never stop the output for a side feed
+                    log.exception("output tap")
             if self._sock:
                 for k in range(n):
                     payload = enc(block[k * spp:(k + 1) * spp])

@@ -7,7 +7,7 @@ library, logs, scheduler and settings; admin also manages users.
 GET  /health                      200 / 503 with reasons
 GET  /listen.mp3                  the program output (viewer)
 GET  /api/session                 who's signed in
-GET  /api/status                  playout, output, library and the next items with times
+GET  /api/status                  playout, output, stream, processing, library and the next items
 GET  /api/history?n=50            recently aired
 GET  /api/log?day=YYYY-MM-DD      a day's log            GET /api/days?start=YYYY-MM-DD
 GET  /api/library?q=&category=&offset=&limit=           GET /api/song?id=  (with envelope)
@@ -65,6 +65,16 @@ def _day(v: str | None, st) -> str:
     if not DAY_RX.match(v):
         raise ValueError("day must be YYYY-MM-DD")
     return v
+
+
+def _masked(s: dict) -> dict:
+    """Settings for the browser: secrets replaced by ******** (sent back unchanged, they're kept)."""
+    for c in s.get("cues") or []:
+        if c.get("token"):
+            c["token"] = "********"
+    if (s.get("icecast") or {}).get("password"):
+        s["icecast"]["password"] = "********"
+    return s
 
 
 def make_handler(st, users: UserStore, token: str | None):
@@ -234,11 +244,7 @@ def make_handler(st, users: UserStore, token: str | None):
             if path == "/api/grid":
                 return self._json(200, {"grid": st.scheduler.grid()})
             if path == "/api/settings":
-                s = st.db.settings()
-                for c in s.get("cues") or []:
-                    if c.get("token"):
-                        c["token"] = "********"
-                return self._json(200, {"settings": s})
+                return self._json(200, {"settings": _masked(st.db.settings())})
             if path == "/api/plays":
                 return self._plays(q)
             if path == "/api/report":
@@ -251,6 +257,9 @@ def make_handler(st, users: UserStore, token: str | None):
             p["output"] = st.output.status() if st.output else None
             p["library"] = st.library.stats()
             p["listeners"] = st.monitor.count
+            p["stream"] = st.icecast.status() if st.icecast else {"on": False}
+            proc = st.player.processor or (st.icecast.processor if st.icecast else None)
+            p["processing"] = dict(proc.meter) if proc else None
             p["today"] = st.logs.today()
             p["day"] = st.db.one("SELECT * FROM days WHERE day = ?", (p["today"],))
             p["station"] = st.db.settings().get("station_name")
@@ -480,13 +489,34 @@ def make_handler(st, users: UserStore, token: str | None):
                     c["token"] = old.get("token", "")
                 if c.get("kind") not in ("http", "udp"):
                     raise ValueError("cue kind must be http or udp")
+            ic = new.get("icecast")
+            if ic is not None:
+                if ic.get("password") == "********":       # unchanged secret
+                    ic["password"] = before["icecast"].get("password", "")
+                from .icecast import validate
+                validate({**before["icecast"], **ic})
+            pr = new.get("processing") or {}
+            if pr:
+                from .processing import PRESETS
+                if pr.get("preset", "medium") not in PRESETS:
+                    raise ValueError("processing preset must be light, medium or heavy")
+                if pr.get("apply_to", "stream") not in ("stream", "all"):
+                    raise ValueError("processing applies to the stream only, or to everything")
+                if not -6 <= float(pr.get("ceiling_db", -1)) <= 0:
+                    raise ValueError("the limiter ceiling must be between -6 and 0 dBFS")
+                if not -6 <= float(pr.get("bass_db", 0)) <= 9:
+                    raise ValueError("bass must be between -6 and +9 dB")
+                if not -30 <= float(pr.get("target_db", -18)) <= -8:
+                    raise ValueError("the AGC target must be between -30 and -8 dBFS")
+                if not 0 <= float(pr.get("highpass_hz", 40)) <= 150:
+                    raise ValueError("the rumble filter must be 0 (off) to 150 Hz")
             if (new.get("gselector") or {}).get("fixed_columns"):
                 from .gselector import _parse_fixed
                 _parse_fixed("x", new["gselector"]["fixed_columns"])
             after = st.db.save_settings(new)
             applied = st.settings_changed(before, after)
             log.info("settings saved by %s%s", self._by(), f" (restarted {', '.join(applied)})" if applied else "")
-            return self._json(200, {"settings": after, "applied": applied})
+            return self._json(200, {"settings": _masked(after), "applied": applied})
 
         def _log_op(self, op: str, b: dict):
             L = st.logs

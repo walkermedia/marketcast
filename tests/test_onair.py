@@ -586,3 +586,173 @@ def test_hour_format_adds_or_drops_a_song_when_scaling_cant_fix_it(station):
         assert sum(1 for i in logs.items(day) if i["state"] == "skipped") >= 1
     finally:
         db.save_settings({"hours": {"on": False}})
+
+
+# ------------------------------------------------------------------ processing and Icecast
+def _music_like(secs=12, seed=3):
+    rng = np.random.default_rng(seed)
+    x = (rng.standard_normal((SR * secs, 2)) * 0.05).astype(np.float32)
+    x[SR * 3:SR * 6] *= 6                              # a loud passage
+    x[SR * 7:SR * 7 + 100] = 0.99                      # a transient spike
+    x[SR * 9:] *= 0.2                                  # a soft passage
+    return x
+
+
+def test_processing_evens_levels_and_never_passes_the_ceiling():
+    from onair.processing import Processor
+    x = _music_like()
+    rms = lambda a: 20 * np.log10(np.sqrt(np.mean(a ** 2)))  # noqa: E731
+    spread_in = rms(x[SR * 4:SR * 6]) - rms(x[SR * 10:SR * 12])
+    for preset in ("light", "medium", "heavy"):
+        p = Processor({"on": True, "preset": preset, "ceiling_db": -1.0, "bass_db": 4})
+        sizes = [960, 48, 333, 1920, 7]                # the output hands over odd block sizes too
+        out, i, k = [], 0, 0
+        while i < len(x):
+            n = sizes[k % len(sizes)]
+            out.append(p.process(x[i:i + n]))
+            i += n
+            k += 1
+        y = np.concatenate(out)
+        assert y.shape == x.shape and np.isfinite(y).all()
+        assert np.abs(y).max() <= 10 ** (-1 / 20) + 1e-6, preset            # never over the ceiling
+        spread_out = rms(y[SR * 4:SR * 6]) - rms(y[SR * 10:SR * 12])
+        assert spread_out < spread_in - 6, (preset, spread_in, spread_out)  # loud and soft brought closer
+
+
+def test_limiter_is_exact_and_delays_15_ms():
+    from onair.processing import Processor
+    p = Processor({"on": True, "agc": False, "preset": "light", "highpass_hz": 0, "ceiling_db": -2.0})
+    p.makeup, p.threshold = 0.0, 50.0                  # limiter only
+    z = np.zeros((SR // 2, 2), np.float32)
+    z[5000] = 1.0
+    z[9000:9480] = 0.3                                 # below the ceiling: untouched
+    y = np.concatenate([p.process(z[i:i + 960]) for i in range(0, len(z), 960)])
+    d = p.latency
+    assert 0.0149 * SR <= d <= 0.0151 * SR
+    assert np.argmax(np.abs(y[:, 0])) == 5000 + d
+    assert abs(y[5000 + d, 0] - 10 ** (-2 / 20)) < 1e-4
+    assert np.allclose(y[9000 + d + 200:9480 + d - 50, 0], 0.3, atol=1e-4)
+
+
+class _FakeIcecast:
+    """Enough of Icecast for a source client: PUT/SOURCE with basic auth, metadata, status-json."""
+
+    def __init__(self, password="hackme"):
+        import socketserver
+        import threading as th
+        self.password, self.bytes, self.head, self.titles, self.sources, self.refused = password, 0, b"", [], 0, 0
+        fake = self
+
+        class H(socketserver.StreamRequestHandler):
+            def handle(self):
+                import base64 as b64
+                import json as js
+                import urllib.parse as up
+                line = self.rfile.readline().decode("latin-1").strip()
+                if not line:
+                    return
+                method, path, _ = line.split(" ", 2)
+                hdr = {}
+                while True:
+                    l2 = self.rfile.readline().decode("latin-1").strip()
+                    if not l2:
+                        break
+                    k, _, v = l2.partition(":")
+                    hdr[k.strip().lower()] = v.strip()
+                auth = hdr.get("authorization", "")
+                ok = auth == "Basic " + b64.b64encode(f"source:{fake.password}".encode()).decode()
+                if path.startswith("/status-json.xsl"):
+                    body = js.dumps({"icestats": {"source": {"listenurl": "http://x:8000/wtic", "listeners": 3}}}).encode()
+                    self.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + body)
+                    return
+                if not ok:
+                    fake.refused += 1
+                    self.wfile.write(b"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    return
+                if path.startswith("/admin/metadata"):
+                    fake.titles.append(up.parse_qs(up.urlparse(path).query).get("song", [""])[0])
+                    self.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Type: text/xml\r\n\r\n<iceresponse><return>1</return></iceresponse>")
+                    return
+                fake.sources += 1
+                self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n" if hdr.get("expect") else b"HTTP/1.0 200 OK\r\n\r\n")
+                self.wfile.flush()
+                while True:
+                    b = self.rfile.read1(65536) if hasattr(self.rfile, "read1") else self.rfile.read(4096)
+                    if not b:
+                        break
+                    if len(fake.head) < 4096:
+                        fake.head += b[:4096]
+                    fake.bytes += len(b)
+
+        class S(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+        self.srv = S(("127.0.0.1", 0), H)
+        self.port = self.srv.server_address[1]
+        th.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def _pump(ic, secs, x=None):
+    """Feed the stream in real time, in 5 ms blocks like the output thread."""
+    x = _music_like(int(secs) + 1) if x is None else x
+    t0 = time.monotonic()
+    for i in range(0, int(secs * SR), 240):
+        ic.feed(x[i:i + 240])
+        lag = t0 + (i + 240) / SR - time.monotonic()
+        if lag > 0:
+            time.sleep(lag)
+
+
+def test_icecast_streams_mp3_with_titles_and_listeners():
+    from onair.icecast import IcecastOut
+    srv = _FakeIcecast()
+    ic = IcecastOut({"on": True, "host": "127.0.0.1", "port": srv.port, "mount": "/wtic", "password": "hackme",
+                     "format": "mp3", "bitrate": 128}, "WTIC", now_playing=lambda: "Mariah Carey - All I Want For Christmas Is You",
+                    processing={"on": True, "preset": "medium"})
+    ic.start()
+    try:
+        _pump(ic, 5.0)
+        st = ic.status()
+        assert st["connected"] and not st["error"], st
+        assert srv.sources == 1 and srv.bytes > 128000 / 8 * 2          # a couple of seconds of 128 kbps
+        assert srv.head[:3] == b"ID3" or (srv.head[0] == 0xFF and srv.head[1] & 0xE0 == 0xE0)   # MP3
+        assert srv.titles and srv.titles[-1] == "Mariah Carey - All I Want For Christmas Is You"
+        assert st["listeners"] == 3 and st["processing"] is not None
+    finally:
+        ic.close()
+        srv.close()
+
+
+def test_icecast_explains_a_wrong_password_and_reconnects():
+    from onair.icecast import IcecastOut, validate
+    srv = _FakeIcecast(password="right")
+    ic = IcecastOut({"on": True, "host": "127.0.0.1", "port": srv.port, "mount": "/wtic", "password": "wrong"}, "WTIC")
+    ic.start()
+    try:
+        _pump(ic, 3.0)
+        st = ic.status()
+        assert not st["connected"] and "password" in (st["error"] or ""), st
+        assert srv.refused >= 1 and srv.bytes == 0
+    finally:
+        ic.close()
+        srv.close()
+    for bad in ({"on": True, "host": ""}, {"mount": "wtic"}, {"format": "wav"}, {"bitrate": 100},
+                {"host": "http://x"}, {"port": 70000}):
+        with pytest.raises(ValueError):
+            validate({"host": "h", **bad})
+    validate({"on": True, "host": "stream.example.com", "port": 8000, "mount": "/wtic", "format": "aac", "bitrate": 64})
+
+
+def test_icecast_never_holds_up_the_output():
+    from onair.icecast import IcecastOut, BUFFER_S
+    ic = IcecastOut({"on": True, "host": "127.0.0.1", "port": 9, "mount": "/x"}, "WTIC")   # nothing there; not started
+    t0 = time.perf_counter()
+    blk = np.zeros((240, 2), np.float32)
+    for _ in range(int(8 * SR / 240)):                 # 8 s of audio with no server: must not block or grow
+        ic.feed(blk)
+    assert time.perf_counter() - t0 < 1.0
+    assert ic.buf_frames <= BUFFER_S * SR and ic.dropped >= 2.9 * SR

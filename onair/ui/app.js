@@ -172,7 +172,8 @@ async function refreshStatus() {
   $("#brand").replaceChildren("onair", S.status.station && S.status.station !== "On Air" ? h("small", {}, S.status.station) : null);
   const st = S.status;
   const out = st.output || {};
-  const problems = [out.error, st.idle === "log" ? "nothing to play" : null, st.underruns ? null : null].filter(Boolean);
+  const sm = st.stream || {};
+  const problems = [out.error, st.idle === "log" ? "nothing to play" : null, sm.on && !sm.connected && sm.error ? `Stream: ${sm.error}` : null].filter(Boolean);
   setHealth(st.running && !problems.length, !st.running ? (st.stopped_reason || "Stopped") : problems[0] ||
     (st.waiting ? "Waiting for Play" : out.livewire ? `On air · Livewire ${out.channel ? "ch " + out.channel : out.destination}` : "On air (Livewire off)"));
   if (S.tab === "onair") updateOnAir();
@@ -260,7 +261,15 @@ function drawNowPlaying() {
   const out = st.output || {};
   const outTxt = out.livewire ? (out.error ? h("span", { class: "bad" }, out.error) : `Livewire ${out.channel ? "ch " + out.channel : ""} ${out.destination} · ${out.packet_ms} ms · L${out.bits}`
     + (out.follow ? ` · clock ${out.follow.locked ? `locked ${out.follow.ppm > 0 ? "+" : ""}${out.follow.ppm} ppm` : "not locked"}` : "")) : "Livewire off";
-  const kids = [h("div", { class: "head" }, state, h("span", {}, st.mode === "manual" ? "Manual" : "Auto"), h("span", { class: "right" }, outTxt))];
+  const sm = st.stream || {};
+  const streamTxt = !sm.on ? null : sm.connected
+    ? h("span", { title: `${sm.url} · ${sm.format?.toUpperCase()} ${sm.bitrate} kbps${sm.title ? " · " + sm.title : ""}` }, `Stream live${sm.listeners != null ? ` · ${sm.listeners} listening` : ""}`)
+    : h("span", { class: "bad", title: sm.url }, sm.error ? `Stream: ${sm.error}` : "Stream connecting…");
+  const pm = st.processing, db = (v) => `${v > 0 ? "+" : ""}${(+v).toFixed(1)} dB`;
+  const procTxt = pm ? h("span", { title: `AGC ${db(pm.agc_db)} · compressor ${db(pm.comp_db)} · limiter ${db(pm.limit_db)} · output ${(+pm.out_db).toFixed(1)} dBFS` },
+    `Processing ${db(pm.agc_db + pm.comp_db + pm.limit_db)}`) : null;
+  const kids = [h("div", { class: "head" }, state, h("span", {}, st.mode === "manual" ? "Manual" : "Auto"),
+    h("span", { class: "right" }, outTxt, streamTxt ? " · " : null, streamTxt, procTxt ? " · " : null, procTxt))];
   if (m) {
     kids.push(h("div", { class: "body" },
         h("div", {}, h("div", { class: "t" }, m.title || "?"), h("div", { class: "a" }, m.artist || ""),
@@ -852,7 +861,7 @@ VIEWS.settings = () => {
   const wrap = h("div", {}, h("h1", {}, "Settings"));
   (async () => {
     const r = await api("/api/settings"); if (!r.ok) return;
-    const s = r.data.settings; const o = s.output, g = s.gselector;
+    const s = r.data.settings; const o = s.output, g = s.gselector, ic = s.icecast || {}, pr = s.processing || {};
     const I = (v, attrs = {}) => h("input", { value: v ?? "", ...attrs });
     const C = (v) => h("input", { type: "checkbox", checked: !!v });
     const Sel = (v, opts) => h("select", {}, opts.map(([k, l]) => h("option", { value: k, selected: String(v) === String(k) }, l)));
@@ -874,6 +883,15 @@ VIEWS.settings = () => {
       g_fixed: I(g.fixed_columns, { style: "min-width:520px" }), g_delim: I(g.delimited_columns, { style: "min-width:360px" }),
       g_match: Sel(g.match, [["id_then_title", "Song ID, then artist + title"], ["id", "Song ID only"], ["title", "Artist + title only"]]),
       g_unmatched: Sel(g.unmatched, [["skip", "Skip it"], ["fill", "Play another song from its category"]]), g_soft: C(g.soft_hours),
+      ic_on: C(ic.on), ic_host: I(ic.host, { placeholder: "e.g. stream.example.com" }), ic_port: I(ic.port, { class: "num" }), ic_mount: I(ic.mount, { placeholder: "/wtic" }),
+      ic_user: I(ic.user), ic_pw: I(ic.password, { type: "password", autocomplete: "new-password" }), ic_tls: C(ic.tls),
+      ic_format: Sel(ic.format, [["mp3", "MP3"], ["aac", "AAC (ADTS)"], ["opus", "Opus (Ogg)"]]),
+      ic_bitrate: Sel(ic.bitrate, [32, 48, 64, 96, 128, 160, 192, 256, 320].map((b) => [b, `${b} kbps`])),
+      ic_name: I(ic.name, { placeholder: s.station_name || "station name" }), ic_desc: I(ic.description), ic_genre: I(ic.genre, { placeholder: "e.g. Christmas" }), ic_url: I(ic.url, { placeholder: "https://" }),
+      ic_public: C(ic.public), ic_meta: C(ic.metadata ?? true),
+      pr_on: C(pr.on), pr_apply: Sel(pr.apply_to, [["stream", "The Icecast stream only"], ["all", "Everything: Livewire, listen-in and stream"]]),
+      pr_preset: Sel(pr.preset, [["light", "Light"], ["medium", "Medium"], ["heavy", "Heavy"]]), pr_agc: C(pr.agc ?? true),
+      pr_target: I(pr.target_db, { class: "num" }), pr_ceiling: I(pr.ceiling_db, { class: "num" }), pr_bass: I(pr.bass_db, { class: "num" }), pr_hp: I(pr.highpass_hz, { class: "num" }),
     };
     const cues = JSON.parse(JSON.stringify(s.cues || []));
     const cueBox = h("div", {});
@@ -909,6 +927,19 @@ VIEWS.settings = () => {
         h("div", { class: "row", style: "margin-top:10px" }, field("Clock", f.clock), field("Follow channel", f.follow_channel, "any always-on Livewire source"), field("Or follow address", f.follow_address),
           h("label", { class: "chk" }, f.sap, "Announce on SAP (AES67 discovery)")),
         h("p", { class: "small muted" }, "Livewire is multicast on the plant network, so this container needs host networking (see the README).")),
+      h("fieldset", {}, h("legend", {}, "Icecast stream"),
+        h("p", { class: "small muted", style: "margin-top:0" }, "Sends the program to an Icecast server as a source, alongside Livewire. If the server drops, onair keeps trying; playout never waits for it. MP3 and AAC streams show the song playing as the stream title."),
+        h("div", { class: "row" }, h("label", { class: "chk" }, f.ic_on, "Stream to Icecast"), field("Server", f.ic_host, "name or address, no http://"), field("Port", f.ic_port),
+          field("Mount point", f.ic_mount), h("label", { class: "chk" }, f.ic_tls, "Use TLS (https)")),
+        h("div", { class: "row", style: "margin-top:10px" }, field("Source user", f.ic_user, "usually source"), field("Source password", f.ic_pw), field("Format", f.ic_format), field("Bitrate", f.ic_bitrate)),
+        h("div", { class: "row", style: "margin-top:10px" }, field("Stream name", f.ic_name), field("Description", f.ic_desc), field("Genre", f.ic_genre), field("Web site", f.ic_url),
+          h("label", { class: "chk" }, f.ic_meta, "Send song titles"), h("label", { class: "chk" }, f.ic_public, "List in the public directory"))),
+      h("fieldset", {}, h("legend", {}, "Audio processing"),
+        h("p", { class: "small muted", style: "margin-top:0" }, "Basic processing: a rumble filter, bass, slow level riding (AGC), a compressor and a peak limiter that never goes over the ceiling. Leave it on the stream only if Livewire already feeds an air processor. Adds 15 ms of delay where it's used."),
+        h("div", { class: "row" }, h("label", { class: "chk" }, f.pr_on, "Process the audio"), field("Process", f.pr_apply), field("Preset", f.pr_preset, "how much it evens out levels"),
+          h("label", { class: "chk" }, f.pr_agc, "Ride levels (AGC)")),
+        h("div", { class: "row", style: "margin-top:10px" }, field("AGC target (dBFS)", f.pr_target, "-30 to -8"), field("Limiter ceiling (dBFS)", f.pr_ceiling, "-6 to 0; -1 suits MP3 and AAC"),
+          field("Bass (dB)", f.pr_bass, "at 120 Hz, -6 to +9"), field("Rumble filter (Hz)", f.pr_hp, "0 = off"))),
       h("fieldset", {}, h("legend", {}, "GSelector import"),
         h("div", { class: "row" }, field("Drop folder", f.g_folder), field("File name for a day", f.g_pattern, "{YYYY} {YY} {MM} {DD}; * matches anything"), h("label", { class: "chk" }, f.g_auto, "Load new logs automatically")),
         h("div", { class: "row", style: "margin-top:10px" }, field("Layout", f.g_format), field("Fixed-width columns", f.g_fixed, "name:start-end, counted from 0"), field("Columns when there's no header", f.g_delim)),
@@ -927,6 +958,11 @@ VIEWS.settings = () => {
           gselector: { folder: f.g_folder.value.trim(), pattern: f.g_pattern.value.trim(), auto_import: f.g_auto.checked, format: f.g_format.value, fixed_columns: f.g_fixed.value,
             delimited_columns: f.g_delim.value, match: f.g_match.value, unmatched: f.g_unmatched.value, soft_hours: f.g_soft.checked },
           cues,
+          icecast: { on: f.ic_on.checked, host: f.ic_host.value.trim(), port: num(f.ic_port) || 8000, mount: f.ic_mount.value.trim() || "/onair", user: f.ic_user.value.trim() || "source",
+            password: f.ic_pw.value, tls: f.ic_tls.checked, format: f.ic_format.value, bitrate: +f.ic_bitrate.value, name: f.ic_name.value.trim(), description: f.ic_desc.value.trim(),
+            genre: f.ic_genre.value.trim(), url: f.ic_url.value.trim(), public: f.ic_public.checked, metadata: f.ic_meta.checked },
+          processing: { on: f.pr_on.checked, apply_to: f.pr_apply.value, preset: f.pr_preset.value, agc: f.pr_agc.checked, target_db: num(f.pr_target) ?? -18,
+            ceiling_db: num(f.pr_ceiling) ?? -1, bass_db: num(f.pr_bass) ?? 0, highpass_hz: num(f.pr_hp) ?? 40 },
         };
         const x = await post("/api/settings", { settings });
         if (x) { toast(x.applied?.length ? `Saved; restarted ${x.applied.join(" and ")}.` : "Saved."); refreshStatus(); }

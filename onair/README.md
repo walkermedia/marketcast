@@ -13,7 +13,8 @@ reporting. It runs as a second Portainer stack next to marketcast, from the same
   adjust them on a waveform. Songs are levelled to one loudness. Soft times wait for the
   next segue; hard times cut in exactly on time with a fade.
 - **Output:** Livewire / AES67 RTP multicast, L24 or L16, 48 kHz stereo. A Listen button
-  plays the same audio in the browser.
+  plays the same audio in the browser. It can also send an Icecast stream (MP3, AAC or Opus)
+  with song titles, and apply basic audio processing to the stream or to everything.
 - **Reports:** every play with date, time, title, artist, album, label, ISRC, composer and
   seconds aired. You can download a CSV, including a SoundExchange-style layout.
 
@@ -128,6 +129,58 @@ For example, with a start mark of 06:00 and an end mark of 59:50:
   An imported log should already put its hour starts at :06:00 (soft) with about 53:50 of
   music per hour.
 
+## Icecast stream
+
+Settings > Icecast stream sends the program to an Icecast 2 server as a source client, at the
+same time as Livewire. Enter the server name (no `http://`), port, mount point (for example
+`/wtic`), source user (usually `source`) and source password, and pick a format:
+
+| Format | Sent as | Song titles |
+|---|---|---|
+| MP3 | `audio/mpeg`, 44.1 kHz | yes |
+| AAC | `audio/aac` (ADTS), 44.1 kHz | yes |
+| Opus | `audio/ogg`, 48 kHz | no (Icecast takes Ogg titles only from the stream itself) |
+
+- The password is never sent back to the browser. Settings shows it as `********`, and saving
+  without changing it keeps the stored one.
+- Song titles ("Artist - Title") are sent to Icecast's metadata URL as each song starts.
+  Turn off *Send song titles* if the server or player shouldn't show them.
+- If the server goes away or refuses the connection, onair keeps trying: after 2 s at first,
+  then backing off to every 30 s. Playout and Livewire never wait for the stream. If the
+  stream falls more than 5 s behind, the oldest audio is dropped and the rest goes out live.
+- On Air shows *Stream live* and the listener count (read from Icecast's `status-json.xsl`),
+  or what's wrong in plain words: wrong password (401), mount in use (403), nothing
+  listening, host not found, or the server dropped the connection.
+- The container only makes outbound connections for this; no ports need opening. With host
+  networking (needed for Livewire) it uses the server's own route to the Icecast host.
+- In the hour format the stream carries the news hole as silence, just like Livewire. If
+  the stream needs network news in that hole, feed it from your stream encoder instead.
+
+## Audio processing
+
+Settings > Audio processing applies basic processing for streaming:
+
+1. **Rumble filter:** a high-pass at 40 Hz by default (0 turns it off).
+2. **Bass:** a low shelf at 120 Hz, −6 to +9 dB.
+3. **AGC:** slowly rides the level towards the target (−18 dBFS by default), at most
+   3 dB a second, within a range set by the preset. It holds through pauses and silence
+   below −45 dBFS, so it doesn't pump up the news hole.
+4. **Compressor:** evens out loud and soft passages within a song.
+5. **Limiter:** a look-ahead peak limiter that never lets a sample over the ceiling
+   (−1 dBFS by default, which leaves room for MP3 and AAC encoding).
+
+The presets set how hard the AGC and compressor work: *Light* keeps more of the music's
+dynamics, *Heavy* is loud and dense. *Process* chooses where it applies:
+
+- **The Icecast stream only** (the default): Livewire and Listen stay clean, for when
+  Livewire already feeds an air chain processor. Changing processing settings doesn't drop
+  the stream.
+- **Everything:** Livewire, Listen and the stream are all processed.
+
+The processing adds 15 ms of delay where it's applied, and uses about 1–2% of one CPU core.
+On Air shows its total gain; hover over it for the AGC, compressor, limiter and output
+levels. It isn't a replacement for a broadcast air chain processor on the AM transmitter.
+
 ## Adding music
 
 - **In the browser:** go to Library → **Upload…**.
@@ -164,7 +217,8 @@ From the server: `docker exec -it <container> python -m onair users list|add|pas
 Every route the UI uses is plain JSON under `/api/`. For scripts, set `API_TOKEN` and send
 `Authorization: Bearer <token>`. Useful routes:
 
-- `GET /api/status`: what's on the air, what's next, and output health.
+- `GET /api/status`: what's on the air, what's next, and output health, including the
+  Icecast stream (`stream`) and the processing levels (`processing`).
 - `POST /api/control` with `{"action":"next"|"play"|"stop"|"stop_after"|"mode", ...}`.
 - `GET /api/plays?from=YYYY-MM-DD&to=YYYY-MM-DD&format=csv[&style=soundexchange]`.
 - `GET /health`: 200 while playout and the output are running.
