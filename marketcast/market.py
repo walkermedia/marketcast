@@ -143,6 +143,7 @@ class Market:
         self.asrun = asrun
         self.state_path = os.path.join(state_dir, f"{self.id}.json") if state_dir else None
         self.last_auto_end: datetime | None = None
+        self.last_break_start: datetime | None = None
         self.configure(cfg)
 
         # live state
@@ -211,6 +212,9 @@ class Market:
         self.default_break_s = float(mix["default_break_s"]) if mix.get("default_break_s") else None
         self.rejoin_after_spots = bool(mix.get("rejoin_after_spots", False))
         self.expect_rejoin = bool(cfg.get("expect_rejoin", True))  # set by the engine from the trigger map
+        # The feed has its own legal ID trigger (set by the engine): IDs then play only from it,
+        # not also from the clock's legal_id on a break.
+        self.expect_legal_id = bool(cfg.get("expect_legal_id", False))
         self.max_break = int(float(mix.get("max_break_s", 360)) * SR)
         self.overlay_queue_max = int(mix.get("overlay_queue", 2))
         # "over" (default): duck the network and play on top. "under": leave the network
@@ -280,8 +284,10 @@ class Market:
             # instead of starting a new break out of phase with the network.
             if self.in_break and not self.rejoin_pending:
                 self.end_break("toggle")
-            elif self.last_auto_end is not None and \
-                    (local - self.last_auto_end).total_seconds() < self.toggle_holdoff_s:
+            elif self.last_auto_end is not None and (
+                    (local - self.last_auto_end).total_seconds() < self.toggle_holdoff_s or
+                    (self.last_break_start is not None and
+                     (local - self.last_break_start).total_seconds() < self.max_break / SR)):
                 self._event("IGNORED", "break", detail="toggle pulse right after a timed-out break: treated as its end")
                 self.last_auto_end = None
             else:
@@ -342,7 +348,7 @@ class Market:
                 source = "clock"
                 paths = [p for cat, cnt in slot.items for p in self._take(cat, cnt)]
             items = [(p, "spot") for p in paths]
-            if slot.legal_id:
+            if slot.legal_id and not self.expect_legal_id:
                 lid = self._take(self.id_category, 1)
                 if lid:
                     self.last_legal_id = local
@@ -350,10 +356,12 @@ class Market:
                         items.append((lid[0], "legal_id"))
                     else:
                         items.insert(0, (lid[0], "legal_id"))
-            if limit_s is None and slot.max_duration_s:
+            if limit_s is None and slot.max_duration_s and not self.expect_rejoin:
                 limit_s = float(slot.max_duration_s)
                 length_from = "clock"
-        if limit_s is None and self.default_break_s:
+        # A feed that sends rejoins ends its own breaks: the clock's duration_s and default_break_s
+        # don't cut them short (max_break_s still guards against a lost rejoin).
+        if limit_s is None and self.default_break_s and not self.expect_rejoin:
             limit_s = self.default_break_s
             length_from = "default"
         if limit_s is None and not self.expect_rejoin:
@@ -362,6 +370,7 @@ class Market:
                         self.id, self.max_break // SR)
             length_from = "max_break_s"
         self.in_break = True
+        self.last_break_start = local
         self.rejoin_pending = False
         self.break_frames = 0
         self.break_deadline = int(limit_s * SR) if limit_s else None
@@ -374,6 +383,8 @@ class Market:
             self.overlay_kill = True
         self.break_info = {"slot": slot_name, "source": source, "break_id": cue.break_id,
                            "duration_s": limit_s, "length_from": length_from or "rejoin cue",
+                           "legal_id": "own trigger" if match and match[0].legal_id and self.expect_legal_id
+                           else (match[0].legal_id if match else None),
                            "items": [os.path.basename(p) for p, _ in items]}
         self._event("BREAK_START", "break", detail=json.dumps(self.break_info))
 

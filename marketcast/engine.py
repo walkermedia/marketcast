@@ -44,8 +44,10 @@ class Engine:
         u = cfg.get("udp") or {}
         self.udp = UdpCues(u, self.source.emit_now) if u.get("port") else None
         self.expect_rejoin = self._feed_sends_rejoin(cfg)
+        sends_id = self._feed_sends_legal_id(cfg)
         for m in cfg["markets"]:
             m["expect_rejoin"] = self.expect_rejoin
+            m["expect_legal_id"] = sends_id
         self.markets = [Market(m, self.cache, self.asrun, state_dir) for m in cfg["markets"]]
         if not self.expect_rejoin:
             for m in self.markets:
@@ -104,11 +106,13 @@ class Engine:
         by_id = {m["id"]: m for m in new_cfg["markets"]}
         new_cfg["markets"] = [by_id[m.id] for m in self.markets if m.id in by_id]
         rejoin = self._feed_sends_rejoin(new_cfg)
+        sends_id = self._feed_sends_legal_id(new_cfg)
         for m in self.markets:
             mcfg = by_id.get(m.id)
             if mcfg is None:
                 continue
             mcfg["expect_rejoin"] = rejoin
+            mcfg["expect_legal_id"] = sends_id
             m.configure(mcfg)
             self.outputs[m.id].reconfigure(self.output_spec(mcfg))
             m.rescan()
@@ -126,6 +130,24 @@ class Engine:
         log.warning("restart requested from the web UI")
         self.restart_requested = True
         self.stop.set()
+
+    @staticmethod
+    def _feed_actions(cfg: dict) -> set:
+        """Every action this feed's trigger maps can produce."""
+        g = cfg.get("gpio") or {}
+        u = cfg.get("udp") or {}
+        rules = (g.get("map", []) if g.get("host") else []) + (u.get("map", []) if u.get("port") else [])
+        if cfg["source"].get("type", "icecast") == "icecast":
+            rules = rules + list(cfg.get("triggers") or [])
+        return {r.get("action") for r in rules}
+
+    @staticmethod
+    def _feed_sends_legal_id(cfg: dict) -> bool:
+        """Does the feed fire its own legal IDs? `engine.legal_id_from_trigger` overrides the guess."""
+        v = cfg["engine"].get("legal_id_from_trigger")
+        if v is not None:
+            return bool(v)
+        return "legal_id" in Engine._feed_actions(cfg)
 
     @staticmethod
     def _feed_sends_rejoin(cfg: dict) -> bool:

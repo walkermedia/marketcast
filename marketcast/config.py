@@ -26,9 +26,9 @@ import yaml
 DEFAULT_TRIGGERS = [
     # ChannelQ-style cue strings in StreamTitle. Adjust to whatever the network actually sends.
     # Optional key=value tokens anywhere in the text: id=<break id> dur=<seconds> cat=<liner category>
-    {"match": r"^\s*(?:BREAK_START|BREAK|SPOTBREAK)\b", "action": "break_start"},
-    {"match": r"^\s*(?:BREAK_END|ENDBREAK|REJOIN)\b", "action": "break_end"},
-    {"match": r"^\s*(?:LEGAL_ID|LEGALID|STATION_ID|TOH_ID)\b", "action": "legal_id"},
+    {"match": r"^\s*(?:BREAK_START|SPOTBREAK|BREAK(?![\s_-]*(?:END|ID)\b))\b", "action": "break_start"},
+    {"match": r"^\s*(?:BREAK_END|ENDBREAK|REJOIN|BREAK[\s-]+END)\b", "action": "break_end"},
+    {"match": r"^\s*(?:LEGAL_ID|LEGALID|STATION_ID|TOH_ID|(?:LEGAL|STATION|BREAK)[\s-]+ID)\b", "action": "legal_id"},
     {"match": r"^\s*(?:LINER|IMAGING|SWEEPER)\b", "action": "liner"},
 ]
 

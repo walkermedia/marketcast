@@ -1,6 +1,6 @@
 """Offline tests for the mixer/state machine (no ffmpeg, no network): run with pytest."""
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pytest
@@ -29,7 +29,8 @@ class FakeCache:
         pass
 
 
-def make_market(tmp_path, slot_duration=None, rejoin=False, **mix):
+def make_market(tmp_path, slot_duration=None, rejoin=False, expect_rejoin=True, expect_legal_id=False,
+                legal_id=None, **mix):
     cats = ("liners", "legal_ids", "spots", "fill") + (("rejoin",) if rejoin else ())
     for cat in cats:
         d = tmp_path / cat
@@ -40,10 +41,12 @@ def make_market(tmp_path, slot_duration=None, rejoin=False, **mix):
         "id": "test", "timezone": "UTC",
         "categories": {c: {"path": [str(tmp_path / c)]} for c in cats},
         "clocks": {"std": {"breaks": [{"name": "A", "at": "15:00", "id": "A", "window_s": 600,
-                                       "duration_s": slot_duration, "items": [{"category": "spots", "count": 2}]}]}},
+                                       "duration_s": slot_duration, "legal_id": legal_id,
+                                       "items": [{"category": "spots", "count": 2}]}]}},
         "schedule": {"default": "std"},
         "mix": {"duck_db": -20, "duck_ms": 10, "duck_lead_ms": 0, "fade_ms": 1, "fill_db": 0, **mix},
         "legal_id_failsafe": {"enabled": False},
+        "expect_rejoin": expect_rejoin, "expect_legal_id": expect_legal_id,
     }
     cache = FakeCache({"liners": 0.1, "legal_ids": 0.2, "spots": 0.3, "fill": 0.05, "rejoin": 0.4}, secs=1.0)
     m = Market(cfg, cache)
@@ -204,7 +207,7 @@ def test_break_toggle_late_end_after_timeout_is_not_a_new_break(tmp_path):
 
 
 def test_no_rejoin_break_length_from_clock_slot(tmp_path):
-    m = make_market(tmp_path, slot_duration=2.5)
+    m = make_market(tmp_path, slot_duration=2.5, expect_rejoin=False)
     m.cue(Cue("break_start", break_id="A"))
     assert m.break_info["length_from"] == "clock"
     x = run(m, 3.5)
@@ -220,7 +223,7 @@ def test_cue_duration_beats_slot_and_default(tmp_path):
 
 
 def test_default_break_length_for_unscheduled_break(tmp_path):
-    m = make_market(tmp_path, default_break_s=1.0)
+    m = make_market(tmp_path, default_break_s=1.0, expect_rejoin=False)
     m.now = datetime(2026, 12, 11, 10, 40, 0, tzinfo=timezone.utc)   # no clock slot near
     m.cue(Cue("break_start"))
     assert m.break_info["length_from"] == "default"
@@ -264,7 +267,7 @@ def test_rejoin_cue_plays_rejoin_cut_then_network(tmp_path):
 
 
 def test_timed_break_ends_with_rejoin_cut(tmp_path):
-    m = make_market(tmp_path, slot_duration=1.5, rejoin=True, rejoin_mix="clear")
+    m = make_market(tmp_path, slot_duration=1.5, rejoin=True, rejoin_mix="clear", expect_rejoin=False)
     m.cue(Cue("break_start", break_id="A"))
     x = run(m, 4.0)
     assert abs(level_at(x, 1.0) - 0.3) < 1e-3   # spot
@@ -312,7 +315,7 @@ def test_rejoin_cut_plays_over_returning_network(tmp_path):
 
 
 def test_rejoin_cut_over_network_own_duck_level(tmp_path):
-    m = make_market(tmp_path, slot_duration=1.0, rejoin=True, rejoin_duck_db=-6)
+    m = make_market(tmp_path, slot_duration=1.0, rejoin=True, rejoin_duck_db=-6, expect_rejoin=False)
     m.cue(Cue("break_start", break_id="A"))
     x = run(m, 3.5)                              # timed break: ends after 1 s on its own
     assert abs(level_at(x, 1.6) - (NET * 10 ** (-6 / 20) + CUT)) < 1e-2
@@ -328,3 +331,88 @@ def test_rejoin_cut_over_network_after_finishing_spot(tmp_path):
     assert abs(level_at(x, 0.5) - 0.3) < 1e-3   # current spot finishes in the clear
     assert abs(level_at(x, 1.3) - (NET * 10 ** (-20 / 20) + CUT)) < 1e-2   # then network + cut
     assert abs(level_at(x, 2.8) - NET) < 1e-2
+
+
+
+# ---------------------------------------------------------------- each trigger does only its own job
+def test_feed_with_rejoins_ends_breaks_on_the_rejoin_not_the_clock(tmp_path):
+    m = make_market(tmp_path, slot_duration=1.0, default_break_s=1.0)      # feed sends rejoins
+    m.cue(Cue("break_start", break_id="A"))
+    assert m.break_info["length_from"] == "rejoin cue" and m.break_info["duration_s"] is None
+    x = run(m, 3.0)
+    assert m.in_break and abs(level_at(x, 2.5) - 0.05) < 1e-3   # still in the break, on fill
+    m.cue(Cue("break_end"))
+    x = run(m, 0.5)
+    assert not m.in_break and abs(level_at(x, 0.4) - 0.5) < 1e-3
+
+
+def test_top_of_hour_rejoin_then_legal_id_is_not_another_break(tmp_path):
+    """The network ends its TOH break, then fires the legal ID at 59:50: the ID plays over the
+    network and no second local break starts."""
+    m = make_market(tmp_path, expect_legal_id=True, legal_id="end")
+    m.now = datetime(2026, 12, 11, 10, 58, 0, tzinfo=timezone.utc)
+    m.cue(Cue("break_start"))
+    run(m, 2.5)
+    m.cue(Cue("break_end"))
+    run(m, 0.3)
+    assert not m.in_break
+    m.cue(Cue("legal_id"), datetime(2026, 12, 11, 10, 59, 50, tzinfo=timezone.utc))
+    x = run(m, 1.5)
+    assert not m.in_break
+    ducked = 0.5 * 10 ** (-20 / 20)
+    assert abs(level_at(x, 0.5) - (ducked + 0.2)) < 1e-3     # ID over the ducked network
+    assert abs(level_at(x, 1.4) - 0.5) < 1e-3                # then straight back to content
+    assert [e["event"] for e in m.recent].count("BREAK_START") == 1
+
+
+def test_clock_legal_id_skipped_when_the_feed_has_its_own_id_trigger(tmp_path):
+    m = make_market(tmp_path, legal_id="end", expect_legal_id=True)
+    m.cue(Cue("break_start", break_id="A"))
+    assert m.break_info["items"] == ["spots0.wav", "spots1.wav"] and m.break_info["legal_id"] == "own trigger"
+    (tmp_path / "x").mkdir()
+    m2 = make_market(tmp_path / "x", legal_id="end")
+    m2.cue(Cue("break_start", break_id="A"))
+    assert m2.break_info["items"][-1].startswith("legal_ids")       # no ID trigger: the clock adds it
+
+
+def test_toggle_end_pulse_long_after_a_timed_out_break_is_still_its_end(tmp_path):
+    m = make_market(tmp_path, max_break_s=600)
+    m.cue(Cue("break_toggle", break_id="A", duration=1.0))
+    run(m, 1.5)
+    assert not m.in_break
+    m.cue(Cue("break_toggle"), m.now + timedelta(seconds=150))
+    assert not m.in_break                                  # 2.5 min later: still that break's end
+
+
+def test_id_and_rejoin_messages_win_over_a_broad_break_rule():
+    from marketcast.triggers import TriggerParser
+    p = TriggerParser([{"match": "^BREAK", "action": "break_start"},
+                       {"match": "ID$", "action": "legal_id"},
+                       {"match": "END$", "action": "break_end"}])
+    assert p.parse({"StreamTitle": "BREAK ID"}).action == "legal_id"
+    assert p.parse({"StreamTitle": "BREAK END"}).action == "break_end"
+    assert p.parse({"StreamTitle": "BREAK 60"}).action == "break_start"
+    d = TriggerParser(DEFAULT_TRIGGERS)
+    for text, action in [("BREAK END", "break_end"), ("BREAK-END", "break_end"), ("BREAK ID", "legal_id"),
+                         ("STATION ID", "legal_id"), ("BREAK", "break_start"), ("BREAK dur=60", "break_start"),
+                         ("BREAK_START id=A", "break_start"), ("REJOIN", "break_end")]:
+        assert d.parse({"StreamTitle": text}).action == action, text
+
+
+def test_udp_id_message_is_not_read_as_a_break():
+    from marketcast.udpcues import UdpCues
+    got = []
+    u = UdpCues({"port": 5999, "map": [{"match": "^BREAK", "action": "break_start"},
+                                       {"match": "LEGAL ?ID", "action": "legal_id"}]}, got.append)
+    u.handle(b"BREAK LEGAL ID", "127.0.0.1")
+    assert [c.action for c in got] == ["legal_id"]
+
+
+def test_engine_knows_when_the_feed_fires_its_own_legal_ids():
+    from marketcast.engine import Engine
+    base = {"engine": {}, "source": {"type": "livewire"}, "triggers": DEFAULT_TRIGGERS}
+    no_id = {"host": "x", "map": [{"port": 1, "pin": 1, "action": "break_start"}]}
+    with_id = {"host": "x", "map": no_id["map"] + [{"port": 1, "pin": 3, "action": "legal_id"}]}
+    assert Engine._feed_sends_legal_id({**base, "gpio": no_id}) is False
+    assert Engine._feed_sends_legal_id({**base, "gpio": with_id}) is True
+    assert Engine._feed_sends_legal_id({**base, "gpio": with_id, "engine": {"legal_id_from_trigger": False}}) is False

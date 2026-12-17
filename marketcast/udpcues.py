@@ -33,7 +33,7 @@ import socket
 import threading
 import time
 
-from .triggers import _KV_RX, ACTIONS, Cue
+from .triggers import _KV_RX, ACTIONS, Cue, pick
 
 log = logging.getLogger(__name__)
 
@@ -165,10 +165,11 @@ class UdpCues:
         fired = []
         hexed = payload.hex()
         for line in lines:
-            rule = next((r for r in self.rules
-                         if (r["hex"] and r["hex"] in hexed) or (r["rx"] and r["rx"].search(line))), None)
-            if rule is None:
+            hit = pick([(r["action"], r) for r in self.rules
+                        if (r["hex"] and r["hex"] in hexed) or (r["rx"] and r["rx"].search(line))])
+            if hit is None:
                 continue
+            rule = hit[1]
             key = (rule["action"], line if not rule["hex"] else rule["hex"])
             now = time.monotonic()
             if now - self._last_fire.get(key, 0) < self.debounce:

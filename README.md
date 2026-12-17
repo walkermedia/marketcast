@@ -197,14 +197,34 @@ python -m marketcast.diagnose http://server:8000/mount [username password]
   out. With no length from any of these, the break runs to `max_break_s`.
   marketcast warns at startup about clock breaks that have no length, and the
   as‑run log records where each break's length came from (`length_from`).
+- **Each trigger does one job.** A break starts only on `break_start` (or a
+  toggle). A feed that sends rejoins ends each break on its rejoin. The clock's
+  `duration_s` and `default_break_s` don't cut those breaks short; they only
+  give the length for feeds with no rejoin. `max_break_s` still ends a break
+  whose rejoin never comes. A `legal_id` plays the ID and nothing else: over
+  the network program, or inside the break if one is running. It never starts
+  a break.
+- **Legal IDs from their own trigger.** When the feed's relay, UDP or metadata
+  map has a `legal_id` rule, IDs play only from that trigger, for example at
+  59:50. A clock slot's `legal_id: start|end` then doesn't add a second ID to
+  the break. The as-run log shows `"legal_id": "own trigger"` for those breaks.
+  Set `engine.legal_id_from_trigger: false` to have the clock add them anyway.
+  The legal ID failsafe still plays one if no ID aired near the top of the hour.
+- **ID and rejoin messages win.** When one message matches more than one rule
+  (for example `BREAK ID` against both `^BREAK` and `ID`), a `legal_id` rule
+  wins, then a `break_end` rule, so an ID or rejoin is never read as a break
+  start. This applies to metadata triggers and UDP messages. The default
+  metadata rules also read `BREAK END` / `BREAK-END` as a rejoin and
+  `BREAK ID` / `STATION ID` as a legal ID.
 - **Per syndicator.** Each syndicator's feed runs as its own config and
   container, with its own source, relay map, clocks and break lengths, so
   different syndicators can use different relay schemes.
 - `break_toggle` has an inherent risk: one missed pulse would leave every
   later break inverted, muting network program and airing it during the
-  breaks. To limit this, a toggle pulse that arrives within
-  `toggle_holdoff_s` (60 s) after a break already ended on its timer is
-  treated as that break's late end, not as a new break. Every break is also
+  breaks. To limit this, a toggle pulse that arrives after a break already
+  ended on its timer is treated as that break's late end, not as a new break,
+  if it comes within `toggle_holdoff_s` (60 s) of that end or within
+  `max_break_s` of that break's start. Every break is also
   capped by `duration` / `max_break_s`. Separate start and rejoin relays don't
   have this problem.
 - The first report after connecting is only a baseline, so reconnecting never
