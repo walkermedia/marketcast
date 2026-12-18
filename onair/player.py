@@ -746,6 +746,12 @@ class Player:
                   "events": list(self.events)[:30], "now": now, "log_version": self.logs.version}
             seg = 0.0 if not m or m.triggered else max(0.0, (m.segue - m.pos) / SR / m.rate)
             st["next_at"] = now + seg
+            w = self._window(now) if self.idle_reason == "hour" else None
+            if w:                                   # the news hole: when it began and when music resumes
+                resumes = w[0] if now < w[0] else w[0] + 3600
+                began = w[1] if now >= w[1] else w[1] - 3600
+                st["hole"] = {"began": began, "resumes": resumes, "left": round(max(0.0, resumes - now), 1)}
+                st["next_at"] = resumes
             return st
 
     def upcoming(self, n: int = 40) -> list[dict]:

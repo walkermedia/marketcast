@@ -175,7 +175,7 @@ async function refreshStatus() {
   const sm = st.stream || {};
   const problems = [out.error, st.idle === "log" ? "nothing to play" : null, sm.on && !sm.connected && sm.error ? `Stream: ${sm.error}` : null].filter(Boolean);
   setHealth(st.running && !problems.length, !st.running ? (st.stopped_reason || "Stopped") : problems[0] ||
-    (st.waiting ? "Waiting for Play" : out.livewire ? `On air · Livewire ${out.channel ? "ch " + out.channel : out.destination}` : "On air (Livewire off)"));
+    (st.waiting ? "Waiting for Play" : st.hole && !st.on_air ? `News break · music at ${fmtClock(st.hole.resumes)}` : out.livewire ? `On air · Livewire ${out.channel ? "ch " + out.channel : out.destination}` : "On air (Livewire off)"));
   if (S.tab === "onair") updateOnAir();
 }
 function setHealth(ok, text) {
@@ -257,7 +257,8 @@ function updateOnAir() {
 
 function drawNowPlaying() {
   const st = S.status, np = $("#np"), m = st.on_air, op = can("operator");
-  const state = !st.running ? h("span", { class: "state stop" }, "STOPPED") : st.waiting ? h("span", { class: "state wait" }, "WAITING FOR PLAY") : h("span", { class: "state run" }, "ON AIR");
+  const state = !st.running ? h("span", { class: "state stop" }, "STOPPED") : st.waiting ? h("span", { class: "state wait" }, "WAITING FOR PLAY")
+    : st.hole && !m ? h("span", { class: "state news" }, "NEWS BREAK") : h("span", { class: "state run" }, "ON AIR");
   const out = st.output || {};
   const outTxt = out.livewire ? (out.error ? h("span", { class: "bad" }, out.error) : `Livewire ${out.channel ? "ch " + out.channel : ""} ${out.destination} · ${out.packet_ms} ms · L${out.bits}`
     + (out.follow ? ` · clock ${out.follow.locked ? `locked ${out.follow.ppm > 0 ? "+" : ""}${out.follow.ppm} ppm` : "not locked"}` : "")) : "Livewire off";
@@ -282,6 +283,15 @@ function drawNowPlaying() {
         m.intro_at ? h("div", { class: "mk intro", style: `left:${pct(m.intro_at, m.length)}%`, title: "Intro ends" }) : null,
         h("div", { class: "mk segue", style: `left:${pct(m.segue_at, m.length)}%`, title: "Segue point" })),
       h("div", { class: "times" }, h("span", { id: "npel" }), h("span", { id: "nprem" })));
+  } else if (st.running && st.hole) {
+    const nx = (st.upcoming || []).find((i) => i.type === "song" && i.song_id);
+    kids.push(h("div", { class: "body" },
+        h("div", {}, h("div", { class: "t" }, "News break"),
+          h("div", { class: "a" }, `Music resumes at ${fmtClock(st.hole.resumes)}`),
+          h("div", { class: "meta" }, nx ? `First up: ${nx.artist ? nx.artist + " – " : ""}${nx.title}` : "Silent until the start mark")),
+        h("div", { class: "clocks" }, h("div", {}, h("div", { class: "k" }, "Music in"), h("div", { class: "v countdown", id: "npcount" })))),
+      h("div", { class: "bar hole", id: "npbar" }, h("div", { class: "fill" })),
+      h("div", { class: "times" }, h("span", { id: "npel" }), h("span", { id: "nprem" })));
   } else {
     kids.push(h("div", { class: "body" }, h("div", {}, h("div", { class: "t muted" }, st.running ? (st.idle === "log" ? "Nothing to play" : "Starting…") : "Silence"),
       h("div", { class: "a" }, !st.running ? (st.stopped_reason || "") : st.idle === "log" ? "The log is empty: load a GSelector log, schedule the day from categories, or add songs." : ""))));
@@ -298,7 +308,17 @@ function drawNowPlaying() {
 }
 function pct(a, b) { return b ? Math.max(0, Math.min(100, 100 * a / b)) : 0; }
 function tickNowPlaying() {
-  const st = S.status; const m = st?.on_air; if (!m || !$("#npbar")) return;
+  const st = S.status; const m = st?.on_air;
+  if (!m && st?.hole && $("#npcount")) {                 // news hole: count down to the start mark
+    const dt = performance.now() / 1000 - S.statusAt;
+    const left = Math.max(0, st.hole.left - dt), len = st.hole.resumes - st.hole.began;
+    $("#npcount").textContent = fmtLen(Math.ceil(left));
+    $("#npbar .fill").style.width = pct(len - left, len) + "%";
+    $("#npel").textContent = "Silent " + fmtLen(len - left);
+    $("#nprem").textContent = "−" + fmtLen(Math.ceil(left)) + "  of " + fmtLen(len);
+    return;
+  }
+  if (!m || !$("#npbar")) return;
   const dt = st.running ? performance.now() / 1000 - S.statusAt : 0;
   const el = Math.min(m.length, m.elapsed + dt);
   $("#npbar .fill").style.width = pct(el, m.length) + "%";

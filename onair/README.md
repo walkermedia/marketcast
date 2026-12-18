@@ -118,7 +118,9 @@ Settings > Hour format plays music only between two marks each hour, timed to la
 For example, with a start mark of 06:00 and an end mark of 59:50:
 
 - From :59:50 to :06:00 the output is silent, for network news and the legal ID. Anything
-  still playing at :59:50 fades out over half a second.
+  still playing at :59:50 fades out over half a second. On Air shows **NEWS BREAK** with a
+  countdown to the start mark, the time music resumes and the first song up, and the top
+  bar reads "News break · music at 06:06:00".
 - The hour's first song starts on :06:00 to the sample.
 - Songs play slightly faster or slower (time scaling, same pitch, up to 4% by default) so the
   last one ends exactly on :59:50. The rate is worked out again as each song starts, so live

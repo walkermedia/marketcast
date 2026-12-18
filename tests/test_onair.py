@@ -655,6 +655,29 @@ def test_fill_off_only_adds_when_scaling_cant_fix_it(station):
         db.save_settings({"hours": {"on": False}})
 
 
+
+def test_status_counts_down_through_the_news_hole(station):
+    db, lib, logs, sch = station
+    db.save_settings({"hours": {"on": True, "start": "00:10", "end": "00:50", "max_stretch_pct": 4, "fade_s": 0.5}})
+    try:
+        day = "2027-01-02"
+        load(logs, day, songs(db, "Hit 0", "Hit 1", "Hit 2", "Hit 3"))
+        sim = Sim(db, lib, logs, day_epoch(day, 3600 * 5 + 2))   # 05:00:02, in the hole
+        sim.run(1)
+        st = sim.p.status()
+        assert st["idle"] == "hour" and st["on_air"] is None
+        assert st["hole"]["resumes"] == day_epoch(day, 3600 * 5 + 10)
+        assert st["hole"]["began"] == day_epoch(day, 3600 * 4 + 50)
+        assert abs(st["hole"]["left"] - 7.0) < 0.1
+        sim.run(4)
+        assert abs(sim.p.status()["hole"]["left"] - 3.0) < 0.1         # counting down
+        sim.run(5)
+        st = sim.p.status()
+        assert "hole" not in st and st["on_air"]["title"] == "Hit 0"   # music on the mark: no countdown
+    finally:
+        db.save_settings({"hours": {"on": False}})
+
+
 # ------------------------------------------------------------------ processing and Icecast
 def _music_like(secs=12, seed=3):
     rng = np.random.default_rng(seed)

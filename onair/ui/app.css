@@ -121,6 +121,9 @@ tbody tr:hover td { background: var(--fill2); }
 .np .state.run { color: #fff; background: var(--ok); }
 .np .state.stop { color: #fff; background: var(--bad); }
 .np .state.wait { color: #fff; background: var(--warn); }
+.np .state.news { color: #fff; background: var(--accent, #0a84ff); }
+.np .countdown { font-variant-numeric: tabular-nums; font-size: 44px; font-weight: 700; letter-spacing: -0.5px; line-height: 1; }
+.np .bar.hole .fill { background: var(--accent, #0a84ff); }
 .np .body { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 24px; padding: 14px 20px 14px; align-items: end; }
 .np .t { font-size: 30px; font-weight: 700; letter-spacing: -.025em; line-height: 1.15; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .np .a { font-size: 19px; color: var(--muted); margin-top: 2px; letter-spacing: -.015em; }
