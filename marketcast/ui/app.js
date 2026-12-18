@@ -444,12 +444,34 @@ function statusRow(m) {
     return h("tr", {},
       h("td", {}, h("strong", {}, m.name), m.name !== m.id ? h("div", { class: "muted small" }, m.id) : null),
       h("td", { class: "mono" }, m.local_time.slice(11, 19)),
-      h("td", {}, h("span", { class: `badge ${mode}` }, mode === "overlay" ? (m.overlay.includes("id") ? "ID" : "liner") : mode)),
-      h("td", { class: "small" }, m.break ? `${m.break.slot || "unscheduled"} · ${fmtLen(m.break.elapsed_s)}${m.break.duration_s ? " / " + fmtLen(m.break.duration_s) : ""} · ${m.break_playing || ""}` : (m.overlay || "")),
+      h("td", {}, h("span", { class: `badge ${mode}` }, mode === "overlay" ? (m.overlay.includes("id") ? "ID" : "liner") : mode),
+        breaksSwitch(m)),
+      h("td", { class: "small" }, m.break ? `${m.break.slot || "unscheduled"} · ${fmtLen(m.break.elapsed_s)}${m.break.duration_s ? " / " + fmtLen(m.break.duration_s) : ""} · ${m.break_playing || ""}`
+        : m.skipped_break ? h("span", { class: "skipnote" }, `Skipped break ${m.skipped_break.slot || m.skipped_break.break_id || ""} · on the network ${fmtLen(m.skipped_break.elapsed_s)}`)
+        : (m.overlay || "")),
       h("td", { class: "small" }, nb ? `${nb.at.slice(0, 5)} (in ${fmtLen(nb.in_s)}) · ${nb.slot} · ${nb.length_s ? fmtLen(nb.length_s) : h("span", { class: "warn" }, "no length")}` : h("span", { class: "muted" }, "—")),
       h("td", { class: "small" }, outputCell(m.id, enc)),
       h("td", {}, can("operator") ? cueButtons(m.id) : ""));
   }
+}
+// Take the network's local breaks, or skip them and stay on the network (saved per market).
+function breaksSwitch(m) {
+  const take = m.take_breaks !== false;
+  if (!can("operator")) return take ? null : h("div", { class: "skipnote small" }, "skipping breaks");
+  const flip = async () => {
+    if (take && m.break) {
+      const v = await modal(`Skip breaks on ${m.name || m.id}?`, "A break is playing now: it ends and the network comes back on the air.",
+        [{ label: "Cancel", value: 0, cls: "ghost" }, { label: "Skip breaks", value: 1, cls: "primary" }]);
+      if (!v) return;
+    }
+    const r = await api("/api/breaks", { method: "POST", body: { take: !take, markets: [m.id] } });
+    toast(r.ok ? `${m.name || m.id}: ${take ? "skipping breaks, staying on the network" : "taking breaks"}` : `Failed: ${r.data?.error || r.status}`);
+    setTimeout(refreshStatus, 300);
+  };
+  return h("div", { class: "brkswitch", title: take ? "Breaks play here. Click to skip them and stay on the network."
+      : "Breaks are skipped: the network stays on the air. Click to take breaks again." },
+    h("button", { class: `small ${take ? "on" : ""}`, onclick: take ? null : flip }, "Take breaks"),
+    h("button", { class: `small ${take ? "" : "on skip"}`, onclick: take ? flip : null }, "Skip"));
 }
 function mountPath(url) {
   try { return new URL(url).pathname; } catch { return String(url || "").replace(/^[a-z]+:\/\/[^/]*/i, "") || String(url); }

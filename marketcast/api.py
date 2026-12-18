@@ -18,6 +18,8 @@ POST /api/cue                  {"action": "liner|legal_id|break_start|break_end|
                                 "markets": ["kabc", ...] (optional, default all),
                                 "network": "channelq" (optional: every market of one network),
                                 "duration": 120, "break_id": "A", "category": "weather"}
+POST /api/breaks               {"take": true|false, "markets": [...] or "network": id (default all)}:
+                               take the network's local breaks, or skip them and stay on the network
 GET  /api/config               the station YAML (text + parsed) and defaults, for the editor
 POST /api/config/validate      {"config": {...}} or {"yaml": "..."} -> errors / warnings / restart needed
 POST /api/config               same body (+ "restart": true) -> validate, back up, save, apply
@@ -418,6 +420,8 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
                 return self._media_delete(body) if self._need("editor") else None
             if path == "/api/cue":
                 return self._cue(body) if self._need("operator") else None
+            if path == "/api/breaks":
+                return self._breaks(body) if self._need("operator") else None
             if path == "/api/diagnose":
                 return self._diagnose(body) if self._need("editor") else None
             if path == "/api/triggers/test":
@@ -515,6 +519,26 @@ def make_handler(engine, hls_root: str, token: str | None, store: ConfigStore | 
             target = markets or (f"network {network}" if network else "all markets")
             log.info("api cue %s -> %s by %s", action, target, self._by())
             return self._json(202, {"queued": action, "markets": markets or "all", "network": network})
+
+        def _breaks(self, body: dict):
+            take = body.get("take")
+            if not isinstance(take, bool):
+                return self._json(400, {"error": "send {\"take\": true} or {\"take\": false}"})
+            markets = body.get("markets")
+            if isinstance(markets, str):
+                markets = [markets]
+            network = body.get("network") or None
+            cue = Cue(action="breaks_take" if take else "breaks_skip", raw=f"by {self._by()}", source="api")
+            try:
+                if network and not markets:
+                    engine.inject(cue, None, network=network)
+                else:
+                    engine.inject(cue, markets)
+            except KeyError as e:
+                return self._json(404, {"error": str(e)})
+            target = markets or (f"network {network}" if network else "all markets")
+            log.info("breaks %s -> %s by %s", "take" if take else "skip", target, self._by())
+            return self._json(202, {"take": take, "markets": markets or "all", "network": network})
 
         # ------------------------------------------------------------ Icecast inspector
         def _network_engine(self, network: str | None):

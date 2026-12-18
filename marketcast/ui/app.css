@@ -166,3 +166,10 @@ table.insp td.insp-diff { background: rgba(255, 190, 60, .10); }
 .diag-steps .di { flex: 0 0 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; color: #fff; background: var(--muted); }
 .diag-steps li.st-ok .di { background: var(--ok); } .diag-steps li.st-warn .di { background: var(--warn); } .diag-steps li.st-fail .di { background: var(--bad); }
 .diag-steps .hint { color: var(--muted); font-size: 13px; margin-top: 2px; }
+
+/* Take / skip local breaks, per market */
+.brkswitch { display: inline-flex; margin-top: 4px; border: 1px solid var(--line, #ccc); border-radius: 6px; overflow: hidden; }
+.brkswitch button { border: 0; border-radius: 0; margin: 0; padding: 2px 8px; background: transparent; color: var(--muted, #888); box-shadow: none; }
+.brkswitch button.on { background: var(--ok); color: #fff; cursor: default; }
+.brkswitch button.on.skip { background: var(--warn, #c98a00); }
+.skipnote { color: var(--warn, #c98a00); }

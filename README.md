@@ -210,6 +210,16 @@ python -m marketcast.diagnose http://server:8000/mount [username password]
   the break. The as-run log shows `"legal_id": "own trigger"` for those breaks.
   Set `engine.legal_id_from_trigger: false` to have the clock add them anyway.
   The legal ID failsafe still plays one if no ID aired near the top of the hour.
+- **Take or skip breaks, per market.** Each market row on the Status page has
+  a **Take breaks / Skip** switch (operator role). With Skip, a break cue
+  leaves that market on the network audio instead of muting it: no local
+  spots, no silence, and the spot rotations don't advance. A legal ID the
+  clock puts on that break still plays over the network, and legal IDs from
+  their own trigger play as usual. Switching to Skip during a break ends it
+  and brings the network straight back. The status shows "Skipped break A ·
+  on the network m:ss" until the network's rejoin, and the as-run log records
+  `BREAK_SKIPPED` / `SKIPPED_END`. The switch is saved in the market's state
+  file, so it survives restarts and redeploys.
 - **ID and rejoin messages win.** When one message matches more than one rule
   (for example `BREAK ID` against both `^BREAK` and `ID`), a `legal_id` rule
   wins, then a `break_end` rule, so an ID or rejoin is never read as a break
@@ -559,6 +569,7 @@ the audio stopped.
 | `POST /api/diagnose` | `{"network":"<id>"}` (its saved URLs) or `{"urls":[...],"username":"...","password":"..."}`: a step-by-step check of each stream (see "Diagnose a stream"). Editor role. |
 | `POST /api/triggers/test` | `{"rules":[{"match":"TOH ID","action":"legal_id"}],"samples":[{"StreamTitle":"..."}]}`: what each sample would cue, without cueing anything. Viewer role. |
 | `POST /api/cue` | `{"action":"break_start","markets":["kabc"],"duration":60}`. Manual or external cues; `markets` omitted = all markets of every network, or add `"network":"<id>"` for one network's markets. Operator role. |
+| `POST /api/breaks` | `{"take": false, "markets": ["kabc"]}`: skip local breaks and stay on the network (`true` takes them again). `markets` omitted = every market, or `"network":"<id>"` for one network's. Saved across restarts. Operator role. |
 | `GET /api/session` | who is signed in, their role, whether first-run setup is needed |
 | `POST /api/login` / `/api/logout` | `{"username","password"}` → session cookie / `{"everywhere": true}` |
 | `POST /api/setup` | `{"code","username","password"}`: first admin, only while there are no users |

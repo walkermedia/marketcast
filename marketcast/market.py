@@ -7,6 +7,9 @@ Buses, summed into the market output:
   overlay  - liners and legal IDs, mixed over the (ducked) network, or for legal IDs
              optionally under it (mix.legal_id_mix: under): network stays at full level
              and the ID plays quietly beneath it
+
+Each market either takes the network's local breaks or skips them (an operator switch,
+kept in the market's state file): a skipped break leaves the network audio on the air.
 """
 from __future__ import annotations
 
@@ -144,6 +147,10 @@ class Market:
         self.state_path = os.path.join(state_dir, f"{self.id}.json") if state_dir else None
         self.last_auto_end: datetime | None = None
         self.last_break_start: datetime | None = None
+        # Take the network's local breaks (default), or skip them and stay on the network.
+        # An operator switch (Status page / POST /api/breaks), saved in the state file.
+        self.take_breaks = True
+        self.skipped: dict | None = None  # the break being skipped right now, if any
         self.configure(cfg)
 
         # live state
@@ -278,6 +285,12 @@ class Market:
             self.now = now_utc
         local = self.local()
         a = cue.action
+        if a in ("breaks_take", "breaks_skip"):
+            self.set_take_breaks(a == "breaks_take", cue.raw)
+            return
+        if not self.take_breaks and not self.in_break and a in ("break_start", "break_end", "break_toggle"):
+            self._skip_cue(a, cue, local)
+            return
         if a == "break_toggle":
             # One pulsed relay marks both ends of the break. If the break already ended on its own
             # (duration / max timeout) moments ago, this pulse is that break's late end: ignore it
@@ -326,6 +339,47 @@ class Market:
                 self.overlay_queue.appendleft((items[0], "legal_id"))
                 while len(self.overlay_queue) > self.overlay_queue_max:
                     self.overlay_queue.pop()
+
+    # ------------------------------------------------------------ take / skip breaks
+    def set_take_breaks(self, take: bool, by: str = "") -> None:
+        if take == self.take_breaks:
+            return
+        self.take_breaks = take
+        self._event("BREAKS_TAKE" if take else "BREAKS_SKIP", "break",
+                    detail=("taking local breaks" if take else "skipping local breaks: staying on the network")
+                    + (f" ({by})" if by else ""))
+        if not take and self.in_break and not self.rejoin_pending:
+            self.end_break("breaks switched to skip")
+        if take:
+            self.skipped = None
+        self.save_state()
+
+    def _skip_cue(self, a: str, cue: Cue, local: datetime) -> None:
+        """Breaks are switched off: the network stays on the air. Spots aren't taken from their
+        rotations, but a legal ID the clock puts on this break still plays (over the network)."""
+        sk = self.skipped
+        active = sk is not None and (local - sk["at"]).total_seconds() < self.max_break / SR
+        if a == "break_end" or (a == "break_toggle" and active):
+            if active:
+                self._event("SKIPPED_END", "break", detail=f"network rejoin ({cue.source}) after "
+                            f"{(local - sk['at']).total_seconds():.0f}s on the network")
+            self.skipped = None
+            return
+        if active and a == "break_start":
+            return  # repeated start for the break already being skipped
+        match = self.schedule.match(local, cue.break_id) if self.schedule else None
+        slot = match[0] if match else None
+        if slot and slot.legal_id and not self.expect_legal_id:
+            lid = self._take(self.id_category, 1)
+            if lid:
+                self.last_legal_id = local
+                self.overlay_queue.appendleft((lid[0], "legal_id"))
+                while len(self.overlay_queue) > self.overlay_queue_max:
+                    self.overlay_queue.pop()
+        self.skipped = {"at": local, "slot": slot.name if slot else None, "break_id": cue.break_id}
+        self._event("BREAK_SKIPPED", "break", detail=json.dumps(
+            {"slot": self.skipped["slot"], "break_id": cue.break_id, "source": cue.source,
+             "legal_id": "played" if slot and slot.legal_id and not self.expect_legal_id else None}))
 
     def _start_break(self, cue: Cue, local: datetime) -> None:
         if self.in_break:
@@ -533,6 +587,8 @@ class Market:
     def tick(self, now_utc: datetime) -> None:
         """Called ~once a second: legal ID failsafe."""
         self.now = now_utc
+        if self.skipped and (self.local() - self.skipped["at"]).total_seconds() >= self.max_break / SR:
+            self.skipped = None  # no rejoin came: stop showing it as a skipped break
         if not self.failsafe:
             return
         local = self.local()
@@ -581,6 +637,8 @@ class Market:
                     self.categories[name].position = int(pos)
             if st.get("last_legal_id"):
                 self.last_legal_id = datetime.fromisoformat(st["last_legal_id"])
+            if "take_breaks" in st:
+                self.take_breaks = bool(st["take_breaks"])
         except Exception as e:  # noqa: BLE001
             log.warning("[%s] could not load state: %s", self.id, e)
 
@@ -588,7 +646,8 @@ class Market:
         if not self.state_path:
             return
         st = {"positions": {k: c.position for k, c in self.categories.items()},
-              "last_legal_id": self.last_legal_id.isoformat() if self.last_legal_id else None}
+              "last_legal_id": self.last_legal_id.isoformat() if self.last_legal_id else None,
+              "take_breaks": self.take_breaks}
         tmp = self.state_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f)
@@ -634,6 +693,10 @@ class Market:
             "local_time": self.local().isoformat(timespec="seconds"),
             "break": dict(self.break_info, elapsed_s=round(self.break_frames / SR, 1)) if self.in_break else None,
             "break_playing": os.path.basename(cur[0]) if cur else None,
+            "take_breaks": self.take_breaks,
+            "skipped_break": {"slot": self.skipped["slot"], "break_id": self.skipped["break_id"],
+                              "elapsed_s": round((self.local() - self.skipped["at"]).total_seconds())}
+            if self.skipped else None,
             "overlay": os.path.basename(ov[0]) if ov else None,
             "overlay_queue": len(self.overlay_queue),
             "last_legal_id": self.last_legal_id.isoformat(timespec="seconds") if self.last_legal_id else None,

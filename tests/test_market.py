@@ -416,3 +416,75 @@ def test_engine_knows_when_the_feed_fires_its_own_legal_ids():
     assert Engine._feed_sends_legal_id({**base, "gpio": no_id}) is False
     assert Engine._feed_sends_legal_id({**base, "gpio": with_id}) is True
     assert Engine._feed_sends_legal_id({**base, "gpio": with_id, "engine": {"legal_id_from_trigger": False}}) is False
+
+
+# ------------------------------------------------------------ take / skip local breaks
+def test_skipped_break_stays_on_the_network(tmp_path):
+    m = make_market(tmp_path)
+    m.cue(Cue("breaks_skip", raw="by qa"))
+    pos = m.categories["spots"].position
+    m.cue(Cue("break_start", break_id="A"))
+    x = run(m, 1.0)
+    assert not m.in_break
+    assert abs(level_at(x, 0.5) - 0.5) < 1e-4            # network at full level, no silence, no spots
+    assert m.categories["spots"].position == pos          # rotation not advanced by the skipped break
+    st = m.status()
+    assert st["take_breaks"] is False and st["skipped_break"]["slot"] == "A"
+    m.cue(Cue("break_end"))
+    assert m.status()["skipped_break"] is None
+    events = [r["event"] for r in m.recent]
+    assert "BREAKS_SKIP" in events and "BREAK_SKIPPED" in events and "SKIPPED_END" in events
+
+
+def test_skipped_break_still_plays_the_clock_legal_id(tmp_path):
+    m = make_market(tmp_path, legal_id="start")
+    m.cue(Cue("breaks_skip"))
+    m.cue(Cue("break_start", break_id="A"))
+    x = run(m, 1.5)
+    assert not m.in_break
+    assert abs(level_at(x, 0.5) - (0.5 * 10 ** (-20 / 20) + 0.2)) < 1e-3   # ID over the ducked network
+    assert m.last_legal_id is not None
+
+
+def test_skip_with_toggle_relay_pairs_the_pulses(tmp_path):
+    m = make_market(tmp_path)
+    m.cue(Cue("breaks_skip"))
+    m.cue(Cue("break_toggle"))                       # start of the network's break: skipped
+    assert m.skipped and not m.in_break
+    m.now += timedelta(seconds=120)
+    m.cue(Cue("break_toggle"))                       # its end
+    assert m.skipped is None and not m.in_break
+    m.cue(Cue("breaks_take"))
+    m.cue(Cue("break_toggle"))                       # next break: taken again
+    assert m.in_break
+
+
+def test_switching_to_skip_mid_break_rejoins_the_network(tmp_path):
+    m = make_market(tmp_path)
+    m.cue(Cue("break_start", break_id="A"))
+    run(m, 0.5)
+    assert m.in_break
+    m.cue(Cue("breaks_skip"))
+    x = run(m, 0.5)
+    assert not m.in_break
+    assert abs(level_at(x, 0.45) - 0.5) < 1e-2
+    m.cue(Cue("break_end"))                          # the network's own rejoin later: nothing to do
+    assert not m.in_break
+
+
+def test_skip_setting_survives_a_restart(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    m = make_market(tmp_path)
+    m.state_path = str(state / "test.json")
+    m.cue(Cue("breaks_skip"))
+    cfg, cache = m.cfg, m.cache
+    m2 = Market(cfg, cache, state_dir=str(state))
+    assert m2.take_breaks is False
+    m2.cue(Cue("breaks_take"))
+    assert Market(cfg, cache, state_dir=str(state)).take_breaks is True
+
+
+def test_breaks_actions_are_not_trigger_actions():
+    from marketcast.triggers import ACTIONS
+    assert "breaks_skip" not in ACTIONS and "breaks_take" not in ACTIONS
