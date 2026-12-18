@@ -356,30 +356,66 @@ class Market:
 
     def _skip_cue(self, a: str, cue: Cue, local: datetime) -> None:
         """Breaks are switched off: the network stays on the air. Spots aren't taken from their
-        rotations, but a legal ID the clock puts on this break still plays (over the network)."""
+        rotations, but the break's legal ID (from the clock) and the rejoin cut still play, over
+        the network: the ID where the clock puts it (start of the break, or at the rejoin) and the
+        rejoin cut when the network rejoins (or when a feed without rejoins reaches the break's length)."""
         sk = self.skipped
         active = sk is not None and (local - sk["at"]).total_seconds() < self.max_break / SR
         if a == "break_end" or (a == "break_toggle" and active):
             if active:
-                self._event("SKIPPED_END", "break", detail=f"network rejoin ({cue.source}) after "
-                            f"{(local - sk['at']).total_seconds():.0f}s on the network")
+                self._skip_end(f"network rejoin ({cue.source})")
             self.skipped = None
             return
         if active and a == "break_start":
             return  # repeated start for the break already being skipped
         match = self.schedule.match(local, cue.break_id) if self.schedule else None
         slot = match[0] if match else None
-        if slot and slot.legal_id and not self.expect_legal_id:
-            lid = self._take(self.id_category, 1)
-            if lid:
-                self.last_legal_id = local
-                self.overlay_queue.appendleft((lid[0], "legal_id"))
-                while len(self.overlay_queue) > self.overlay_queue_max:
-                    self.overlay_queue.pop()
-        self.skipped = {"at": local, "slot": slot.name if slot else None, "break_id": cue.break_id}
+        lid_at = slot.legal_id if slot and slot.legal_id and not self.expect_legal_id else None
+        if lid_at and lid_at != "end":
+            self._queue_overlay(self.id_category, "legal_id", local)
+        # Same length rules as a taken break, so a feed that sends no rejoin still gets its rejoin cut.
+        length = cue.duration
+        if length is None and not self.expect_rejoin:
+            length = (float(slot.max_duration_s) if slot and slot.max_duration_s else None) or self.default_break_s
+        self.skipped = {"at": local, "slot": slot.name if slot else None, "break_id": cue.break_id,
+                        "id_at_end": lid_at == "end", "length_s": length}
         self._event("BREAK_SKIPPED", "break", detail=json.dumps(
             {"slot": self.skipped["slot"], "break_id": cue.break_id, "source": cue.source,
-             "legal_id": "played" if slot and slot.legal_id and not self.expect_legal_id else None}))
+             "legal_id": lid_at and ("at the rejoin" if lid_at == "end" else "played"),
+             "length_s": length}))
+
+    def _queue_overlay(self, category: str, kind: str, local: datetime | None = None) -> bool:
+        """Put one clip from `category` at the front of the overlay queue (over the network)."""
+        if kind == "rejoin":
+            path = self._rejoin_cut()
+            items = [path] if path else []
+        else:
+            items = self._take(category, 1)
+        if not items:
+            return False
+        if kind == "legal_id":
+            self.last_legal_id = local or self.local()
+        self.overlay_queue.appendleft((items[0], kind))
+        self.cache.request(items[0])
+        while len(self.overlay_queue) > self.overlay_queue_max:
+            self.overlay_queue.pop()
+        return True
+
+    def _skip_end(self, reason: str) -> None:
+        """The network's break is over: play the end-of-break legal ID (if the clock has one there),
+        then the rejoin cut, over the network, as a taken break would."""
+        sk = self.skipped
+        if not sk:
+            return
+        played = []
+        if self._queue_overlay(self.rejoin_category, "rejoin"):
+            played.append("rejoin cut")
+        if sk.get("id_at_end") and self._queue_overlay(self.id_category, "legal_id"):
+            played.insert(0, "legal ID")  # queued in front of the rejoin cut
+        self._event("SKIPPED_END", "break", detail=f"{reason} after "
+                    f"{(self.local() - sk['at']).total_seconds():.0f}s on the network"
+                    + (f"; playing {' then '.join(played)}" if played else ""))
+        self.skipped = None
 
     def _start_break(self, cue: Cue, local: datetime) -> None:
         if self.in_break:
@@ -587,8 +623,12 @@ class Market:
     def tick(self, now_utc: datetime) -> None:
         """Called ~once a second: legal ID failsafe."""
         self.now = now_utc
-        if self.skipped and (self.local() - self.skipped["at"]).total_seconds() >= self.max_break / SR:
-            self.skipped = None  # no rejoin came: stop showing it as a skipped break
+        if self.skipped:
+            gone = (self.local() - self.skipped["at"]).total_seconds()
+            if self.skipped.get("length_s") and gone >= self.skipped["length_s"]:
+                self._skip_end("break length reached")
+            elif gone >= self.max_break / SR:
+                self._skip_end("no rejoin received (max_break_s)")
         if not self.failsafe:
             return
         local = self.local()

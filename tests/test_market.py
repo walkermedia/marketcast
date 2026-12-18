@@ -488,3 +488,60 @@ def test_skip_setting_survives_a_restart(tmp_path):
 def test_breaks_actions_are_not_trigger_actions():
     from marketcast.triggers import ACTIONS
     assert "breaks_skip" not in ACTIONS and "breaks_take" not in ACTIONS
+
+
+def test_skipped_break_plays_the_rejoin_cut_at_the_network_rejoin(tmp_path):
+    m = make_market(tmp_path, rejoin=True, rejoin_duck_db=-20)
+    m.cue(Cue("breaks_skip"))
+    m.cue(Cue("break_start", break_id="A"))
+    x = run(m, 0.5)
+    assert abs(level_at(x, 0.4) - 0.5) < 1e-4                 # network on the air during the break
+    m.cue(Cue("break_end"))
+    x = run(m, 1.5)
+    assert abs(level_at(x, 0.5) - (0.5 * 10 ** (-20 / 20) + 0.4)) < 1e-3   # rejoin cut over the ducked network
+    assert abs(level_at(x, 1.4) - 0.5) < 1e-2
+    assert any(r["event"] == "SKIPPED_END" and "rejoin cut" in r["detail"] for r in m.recent)
+
+
+def test_skipped_break_with_rejoin_mix_clear_keeps_the_network_on(tmp_path):
+    m = make_market(tmp_path, rejoin=True, rejoin_mix="clear", rejoin_duck_db=-20)
+    m.cue(Cue("breaks_skip"))
+    m.cue(Cue("break_start", break_id="A"))
+    m.cue(Cue("break_end"))
+    x = run(m, 1.5)
+    assert abs(level_at(x, 0.5) - (0.5 * 10 ** (-20 / 20) + 0.4)) < 1e-3   # over the network, never muted
+
+
+def test_skipped_break_end_id_then_rejoin_cut(tmp_path):
+    m = make_market(tmp_path, rejoin=True, legal_id="end", rejoin_duck_db=-20)
+    m.cue(Cue("breaks_skip"))
+    m.cue(Cue("break_start", break_id="A"))
+    x = run(m, 0.5)
+    assert abs(level_at(x, 0.4) - 0.5) < 1e-4                 # no ID at the start: it belongs at the end
+    m.cue(Cue("break_end"))
+    x = run(m, 2.5)
+    duck = 0.5 * 10 ** (-20 / 20)
+    assert abs(level_at(x, 0.5) - (duck + 0.2)) < 1e-3       # legal ID first
+    assert abs(level_at(x, 1.5) - (duck + 0.4)) < 1e-3       # then the rejoin cut
+
+
+def test_skipped_break_on_a_feed_without_rejoins_ends_at_its_length(tmp_path):
+    m = make_market(tmp_path, slot_duration=60, rejoin=True, expect_rejoin=False)
+    m.cue(Cue("breaks_skip"))
+    m.cue(Cue("break_start", break_id="A"))
+    assert m.skipped["length_s"] == 60
+    m.tick(m.now + timedelta(seconds=30))
+    assert m.skipped
+    m.tick(m.now + timedelta(seconds=31))
+    assert m.skipped is None
+    assert m.overlay_queue and m.overlay_queue[0][1] == "rejoin"
+
+
+def test_own_trigger_legal_id_plays_while_skipping(tmp_path):
+    m = make_market(tmp_path, expect_legal_id=True, legal_id="start")
+    m.cue(Cue("breaks_skip"))
+    m.cue(Cue("break_start", break_id="A"))
+    assert not m.overlay_queue                                # clock ID not added: the feed sends its own
+    m.cue(Cue("legal_id"))
+    x = run(m, 1.0)
+    assert abs(level_at(x, 0.5) - (0.5 * 10 ** (-20 / 20) + 0.2)) < 1e-3

@@ -213,9 +213,17 @@ python -m marketcast.diagnose http://server:8000/mount [username password]
 - **Take or skip breaks, per market.** Each market row on the Status page has
   a **Take breaks / Skip** switch (operator role). With Skip, a break cue
   leaves that market on the network audio instead of muting it: no local
-  spots, no silence, and the spot rotations don't advance. A legal ID the
-  clock puts on that break still plays over the network, and legal IDs from
-  their own trigger play as usual. Switching to Skip during a break ends it
+  spots, no silence, and the spot rotations don't advance. Legal IDs and
+  rejoins still play, over the network:
+  - legal IDs from their own trigger (59:50) play as usual;
+  - a clock slot's `legal_id: start` plays when the break starts, and
+    `legal_id: end` plays at the rejoin;
+  - the rejoin cut plays when the network rejoins, ducking the network as it
+    does after a taken break (even with `rejoin_mix: clear`, since the network
+    is on the air). On a feed that sends no rejoin, it plays when the break's
+    length (cue `dur=`, clock `duration_s` or `default_break_s`) runs out.
+
+  Switching to Skip during a break ends it
   and brings the network straight back. The status shows "Skipped break A ·
   on the network m:ss" until the network's rejoin, and the as-run log records
   `BREAK_SKIPPED` / `SKIPPED_END`. The switch is saved in the market's state
