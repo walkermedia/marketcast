@@ -588,6 +588,73 @@ def test_hour_format_adds_or_drops_a_song_when_scaling_cant_fix_it(station):
         db.save_settings({"hours": {"on": False}})
 
 
+
+def _aired_earlier(db, day, *titles):
+    for k, t in enumerate(titles):
+        r = db.one("SELECT * FROM songs WHERE title = ?", (t,))
+        db.x("INSERT INTO plays (started, song_id, title, artist, category, type) VALUES (?, ?, ?, ?, ?, 'song')",
+             (day_epoch(day, 3600 + k * 60), r["id"], r["title"], r["artist"], r["category"]))
+
+
+def test_short_hour_is_filled_with_songs_not_played_today(station):
+    db, lib, logs, sch = station
+    db.save_settings({"hours": {"on": True, "start": "00:10", "end": "01:05", "max_stretch_pct": 4, "fade_s": 0.5}})
+    try:
+        day = "2026-12-30"
+        _aired_earlier(db, day, "Hit 2", "Hit 3")              # played at 01:00 today
+        rows = songs(db, "Hit 0", "Hit 1")                      # ~19 s of music for a 55 s window
+        load(logs, day, rows)
+        db.x("UPDATE items SET category = 'Power' WHERE day = ?", (day,))
+        sim = Sim(db, lib, logs, day_epoch(day, 3600 * 5 + 5))  # 05:00:05, in the news hole
+        sim.run(62)
+        fills = [i for i in logs.items(day) if (i.get("data") or {}).get("fill")]
+        assert len(fills) >= 3, [i["title"] for i in logs.items(day)]
+        titles = [i["title"] for i in fills]
+        assert set(titles[:2]) == {"Hit 4", "Hit 5"}             # songs not played today go first;
+        assert titles[2:] in ([], ["Hit 2"], ["Hit 2", "Hit 3"])  # then, if the category runs out, the
+                                                                  # one aired longest ago (no dead air)
+        assert len(set(titles)) == len(titles) and not {"Hit 0", "Hit 1"} & set(titles)
+        plays = db.q("SELECT * FROM plays WHERE started >= ? ORDER BY started", (day_epoch(day, 3600 * 5),))
+        assert abs(plays[-1]["ended"] - day_epoch(day, 3600 * 5 + 65)) < 0.05      # lands on the end mark
+        assert any("short: added" in e["text"] for e in sim.p.events)
+    finally:
+        db.save_settings({"hours": {"on": False}})
+
+
+def test_fill_skips_songs_coming_up_later_today(station):
+    db, lib, logs, sch = station
+    db.save_settings({"hours": {"on": True, "start": "00:10", "end": "00:50", "max_stretch_pct": 4, "fade_s": 0.5}})
+    try:
+        day = "2026-12-31"
+        later = songs(db, "Hit 4", "Hit 5")
+        load(logs, day, songs(db, "Hit 0") + [{"type": "song", "song_id": r["id"], "title": r["title"],
+                                              "artist": r["artist"], "sched": 3600 * 9} for r in later])
+        db.x("UPDATE items SET category = 'Power' WHERE day = ?", (day,))
+        sim = Sim(db, lib, logs, day_epoch(day, 3600 * 5 + 5))
+        sim.run(48)
+        fills = [i["title"] for i in logs.items(day) if (i.get("data") or {}).get("fill")]
+        assert fills and not {"Hit 4", "Hit 5"} & set(fills), fills
+    finally:
+        db.save_settings({"hours": {"on": False}})
+
+
+def test_fill_off_only_adds_when_scaling_cant_fix_it(station):
+    db, lib, logs, sch = station
+    # 3 songs need ~28 s and the window is 29 s: within the 4% scaling, so with fill off nothing is added
+    db.save_settings({"hours": {"on": True, "start": "00:10", "end": "00:39", "max_stretch_pct": 4,
+                                "fade_s": 0.5, "fill": False}})
+    try:
+        day = "2027-01-01"
+        load(logs, day, songs(db, "Hit 0", "Hit 1", "Hit 2"))
+        db.x("UPDATE items SET category = 'Power' WHERE day = ?", (day,))
+        sim = Sim(db, lib, logs, day_epoch(day, 3600 * 5 + 5))
+        sim.run(36)
+        fills = [i for i in logs.items(day) if (i.get("data") or {}).get("fill")]
+        assert not fills                                        # ~1 s short: slowed down, nothing added
+    finally:
+        db.save_settings({"hours": {"on": False}})
+
+
 # ------------------------------------------------------------------ processing and Icecast
 def _music_like(secs=12, seed=3):
     rng = np.random.default_rng(seed)

@@ -197,9 +197,11 @@ class Scheduler:
         return songs, artists, titles
 
     def pick(self, category: str, at: float, history=None, exclude: set | None = None,
-             fit: float | None = None) -> dict | None:
+             fit: float | None = None, fresh: tuple[float, float] | None = None) -> dict | None:
         """The best song in `category` to air at unix time `at`. With `fit` (seconds), among the songs
-        that keep separation, the one whose length is closest to it."""
+        that keep separation, the one whose length is closest to it. With `fresh` (t0, t1): songs that
+        haven't aired and aren't in the log between t0 and t1 (e.g. today) come first, as long as they
+        keep artist separation at least loosely; title separation always comes first."""
         cat = self.db.one("SELECT * FROM categories WHERE name = ?", (category,))
         if not cat:
             return None
@@ -224,6 +226,10 @@ class Scheduler:
             rank = 0 if tg >= tsep and ag >= asep else 1 if tg >= tsep and ag >= near else 2 if tg >= tsep \
                 else 3 if tg >= near and ag >= near else 4 if tg > 60 else 5
             last = max((t for t in songs.get(c["id"], ()) if t <= at), default=0)
+            if fresh:
+                used = any(fresh[0] <= t < fresh[1] for t in songs.get(c["id"], ())) or \
+                    any(fresh[0] <= t < fresh[1] for t in titles.get(norm_title(c["title"]), ()))
+                rank = (0 if rank <= 1 else rank, used, rank)
             scored.append((rank, last, c))
         best = min(s[0] for s in scored)
         pool = sorted((s for s in scored if s[0] == best), key=lambda s: s[1])

@@ -428,23 +428,41 @@ class Player:
         def off(n):                              # how far from playing at normal speed, as a log ratio
             return abs(np.log(n / left)) if n > 0 else 99.0
 
-        for _ in range(4):
+        fill = h.get("fill", True)
+        added, short0, sched = [], None, None
+        for _ in range(60):
             seq = [song] + [x[1] for x in rest]
             n = need(seq)
-            if abs(n - left) > 600:              # way off (joined mid-hour, or a log for another format): leave it
+            if n - left > 600:                   # way long (a log for another format): leave it
                 break
-            if n < left * (1 - m) - 0.5:         # short even at the slowest: add a song that fits
+            # Short: add songs, one at a time, while each brings the hour closer to normal speed. With
+            # the fill setting on, that's whenever the hour is short, using songs not played today;
+            # off, only once the hour is short even at the slowest scaling.
+            if n < left - 0.5 and (fill or n < left * (1 - m) - 0.5):
                 from .scheduler import Scheduler
                 cat = (rest[-1][1] if rest else song).get("category") or it.get("category")
                 after = rest[-1][0] if rest else it
-                pick = Scheduler(self.db, self.logs).pick(cat, now + n, fit=left - n + _overlap(seq[-1])) if cat else None
-                if not pick or off(need(seq + [pick])) >= off(n):
+                gap = left - n + _overlap(seq[-1])
+                if sched is None:
+                    sched = Scheduler(self.db, self.logs)
+                    day0 = self.logs.day_start(self.logs.today(now))
+                    fresh = (day0, day0 + 86400) if fill else None
+                    hist = sched._history(now - 3600, now + 3600)
+                    taken = {x[1]["id"] for x in rest} | {song["id"]}
+                at = now + n - _overlap(seq[-1])
+                # A big gap takes ordinary songs; the last one is picked by length to land the hour.
+                pick = sched.pick(cat, at, history=hist, exclude=taken, fresh=fresh,
+                                  fit=gap if gap < 480 else None) if cat else None
+                if not pick or pick["id"] in taken or off(need(seq + [pick])) >= off(n):
                     break
                 new = self.logs.insert({"type": "song", "song_id": pick["id"], "title": pick["title"],
                                         "artist": pick["artist"], "category": cat, "ext_id": pick.get("ext_id"),
                                         "sched": after.get("sched"), "data": {"fill": True}}, after_id=after["id"])
+                sched._record(hist, pick, at)
+                taken.add(pick["id"])
                 rest.append((new, self.library.get(pick["id"])))
-                self.event(f"Hour running {left - n:.0f} s short: added {pick['artist']} - {pick['title']} to fill it")
+                short0 = left - n if short0 is None else short0
+                added.append(f"{pick['artist']} - {pick['title']}")
             elif n > left * (1 + m) + 0.5 and rest:  # long even at the fastest: drop the song that fits best
                 k = min(range(len(rest)), key=lambda i: off(need(seq[:i + 1] + seq[i + 2:])))
                 if off(need(seq[:k + 1] + seq[k + 2:])) >= off(n):
@@ -454,6 +472,9 @@ class Player:
                 self.event(f"Hour running {n - left:.0f} s long: dropped {drop[1]['artist']} - {drop[1]['title']}")
             else:
                 break
+        if added:
+            self.event(f"Hour running {short0:.0f} s short: added {len(added)} song{'s' if len(added) > 1 else ''} "
+                       f"to fill it: " + "; ".join(added))
         n = need([song] + [x[1] for x in rest])
         r = n / left
         rc = min(1 + m, max(1 - m, r))

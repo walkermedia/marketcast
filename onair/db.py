@@ -112,6 +112,7 @@ DEFAULT_SETTINGS = {
         "end": "59:50",                # last song ends here (before the legal ID)
         "max_stretch_pct": 4.0,        # songs may play up to this much faster or slower (same pitch)
         "fade_s": 0.5,                 # fade of anything still playing at the end mark
+        "fill": True,                  # a short hour gets songs not played today, to land on the end mark
     },
     "default_artist_sep_min": 60,
     "default_title_sep_min": 180,

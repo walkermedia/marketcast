@@ -123,8 +123,17 @@ For example, with a start mark of 06:00 and an end mark of 59:50:
 - Songs play slightly faster or slower (time scaling, same pitch, up to 4% by default) so the
   last one ends exactly on :59:50. The rate is worked out again as each song starts, so live
   edits, skips and Next are absorbed. The On Air page shows each song's rate (+1.2%).
-- If an hour can't be made to fit within that, onair adds a song that fits from the same
-  category, or drops one, and notes it in the event list.
+- **A short hour is filled.** When an hour's songs come up short (songs missing from the
+  library, skips, a log that's light), onair adds songs from the same category until the
+  hour lands on the end mark with as little time scaling as possible. It picks songs that
+  haven't aired today and aren't in the log later today, keeping title and artist
+  separation, and picks the last one by length so the hour ends on time. Only if the
+  category has no unplayed songs left does it use the one that aired longest ago, rather
+  than leave dead air. Each fill is marked in the log and listed in the event list.
+  Turn off *Fill a short hour with songs not played today* (Settings > Hour format) to add
+  songs only when even the most time scaling can't make the hour fit.
+- An hour that's too long even at the fastest scaling drops the song that fits best, and
+  notes it in the event list.
 - Days scheduled from categories fill each hour's window, choosing the last songs by length.
   An imported log should already put its hour starts at :06:00 (soft) with about 53:50 of
   music per hour.
