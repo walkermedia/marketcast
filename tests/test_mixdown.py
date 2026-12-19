@@ -96,3 +96,35 @@ def test_render_is_exactly_the_target_length(tmp_path):
     assert info["peak_db"] <= -1.0
     assert abs(info["rate"] - 1.02) < 1e-6
     assert items[1]["start_s"] > 0 and items[2]["start_s"] > items[1]["start_s"]
+
+
+def test_rotation_spreads_titles_and_artists_evenly():
+    from onair.mixdown import plan_rotation
+    import random
+    rnd = random.Random(3)
+    songs, weights = {}, {}
+    for i in range(70):                      # 70 songs, 25 artists, some titles in several versions
+        c = f"R{i:03d}"
+        songs[c] = song(c, f"Artist {i % 25}", f"Title {i % 45}", length=rnd.uniform(130, 260))
+        weights[c] = 6 if i < 12 else (3 if i < 40 else 1.5)
+    p, plan, spacing = plan_rotation(songs, weights, target=3230.0, max_stretch=0.02)
+    assert len(plan) == 24
+    flat = [it["song"] for h in plan for it in h]
+    for h in plan:
+        assert abs(p.rate(h) - 1) <= 0.02
+        hs = [it["song"] for it in h]
+        assert len({s.tkey for s in hs}) == len(hs)                     # no title twice in an hour
+        names = [a for s in hs for a in s.akeys]
+        assert len(names) == len(set(names))                            # no artist twice in an hour
+    for a, b in zip(flat, flat[1:] + flat[:1]):                          # loop boundary included
+        assert not a.clashes(b)
+    # the hits come round regularly: no long hole and no bunching
+    n = len(flat)
+    for c in [f"R{i:03d}" for i in range(12)]:
+        pos = [k for k, s in enumerate(flat) if s.cart == c]
+        gaps = [(b - a) % n for a, b in zip(pos, pos[1:] + pos[:1])]
+        assert min(gaps) >= 0.5 * n / len(pos) and max(gaps) <= 1.8 * n / len(pos), (c, gaps)
+    # plays follow the weights
+    hits = sum(p.used[f"R{i:03d}"] for i in range(12)) / 12
+    deep = sum(p.used[f"R{i:03d}"] for i in range(40, 70)) / 30
+    assert 2.5 < hits / deep < 6

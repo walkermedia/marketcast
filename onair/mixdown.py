@@ -1,4 +1,4 @@
-"""Hour mixdown: turn a music log into finished, exactly timed hour files.
+"""Hour mixdown: turn a music log or a rotation into finished, exactly timed hour files.
 
 The same idea as onair's hour format, rendered to disk instead of played live:
 each hour's music starts at the start mark (default :06:00, after the news hole) and
@@ -7,6 +7,10 @@ that stretch: 53:50 of audio, ready to drop into any automation system.
 
   python -m onair.mixdown --music "I:/WTIC/onair/music/Christmas" \\
       --log "I:/WTIC/onair/logs/WTIC-20261216.csv" --out "I:/Christmas 24x7" --name "Christmas 24x7"
+
+Or build the hours from a rotation (--rotation: Cart, Artist, Title, Category, Weight) and
+every song, title and artist is spaced evenly across the set by its weight; see
+RotationPlanner. --music may be given more than once.
 
 How an hour is made
   1. Follow the log. Songs are found by the cart number at the front of the file name
@@ -106,8 +110,12 @@ class Song:
 _CART = re.compile(r"^([A-Za-z]{0,4}\d{3,}[A-Za-z0-9]*)\b")
 
 
-def load_library(music: str, library_csv: str | None, cache_path: str, log=print) -> dict[str, Song]:
-    info = {}
+def load_library(music: str | list[str], library_csv: str | None, cache_path: str, log=print,
+                 info: dict[str, dict] | None = None, only: set[str] | None = None) -> dict[str, Song]:
+    """Songs from one or more folders, keyed by the cart number at the front of the file name.
+    info (or library_csv) overrides artist, title and type by cart; with only, other carts are
+    skipped before analysis, so a big library costs nothing but the songs in use."""
+    info = dict(info or {})
     if library_csv and os.path.exists(library_csv):
         with open(library_csv, encoding="utf-8-sig") as f:
             for r in csv.DictReader(f):
@@ -122,15 +130,23 @@ def load_library(music: str, library_csv: str | None, cache_path: str, log=print
         cache = {}
     files = cache.setdefault("files", {})
     songs: dict[str, Song] = {}
-    names = sorted(n for n in os.listdir(music) if os.path.splitext(n)[1].lower() in AUDIO_EXT)
+    folders = [music] if isinstance(music, str) else list(music)
+    names = []
+    for d in folders:
+        for n in sorted(os.listdir(d)):
+            if os.path.splitext(n)[1].lower() not in AUDIO_EXT:
+                continue
+            m = _CART.match(n)
+            if not m:
+                log(f"  skipped (no cart number at the front): {n}")
+                continue
+            if only is None or m.group(1).upper() in only:
+                names.append((d, n, m.group(1).upper()))
     todo = 0
-    for i, name in enumerate(names):
-        m = _CART.match(name)
-        if not m:
-            log(f"  skipped (no cart number at the front): {name}")
-            continue
-        cart = m.group(1).upper()
-        path = os.path.join(music, name)
+    for i, (folder, name, cart) in enumerate(names):
+        if cart in songs:
+            continue                                    # first folder wins
+        path = os.path.join(folder, name)
         st = os.stat(path)
         key = f"{st.st_size}:{int(st.st_mtime)}"
         ent = files.get(name)
@@ -269,6 +285,229 @@ class Planner:
         if len(out) > 1 and out[-1][-1]["song"].clashes(out[0][0]["song"]):
             print("  note: the last hour's last song and the first hour's first song share a title or artist")
         return out
+
+
+def load_rotation(path: str) -> dict[str, dict]:
+    """Rotation CSV: Cart, Artist, Title, Category, Weight (relative plays per day)."""
+    out = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f):
+            cart = (r.get("Cart") or "").strip().upper()
+            if cart:
+                out[cart] = {"Artist": (r.get("Artist") or "").strip(), "Title": (r.get("Title") or "").strip(),
+                             "Type": (r.get("Category") or r.get("Type") or "").strip(),
+                             "weight": float(r.get("Weight") or 1)}
+    return out
+
+
+class RotationPlanner:
+    """Builds the hours from a rotation instead of a log, spacing everything evenly.
+
+    Each song has a weight; a song of weight w is due every W/w songs (W = all the weights),
+    and every slot takes the song that is most overdue. A title (any version) and an artist
+    (any credit) are due the same way from their songs' weights, and are kept at least
+    `spread` of their own interval apart, and never twice in an hour. So the hits come round
+    every few hours, the rest less often, and no title or artist bunches up. The set is planned
+    twice through and the second pass kept, so it also spreads evenly across the loop from the
+    last hour back to the first."""
+
+    def __init__(self, songs: dict[str, Song], weights: dict[str, float], target: float,
+                 max_stretch: float, spread: float = 0.7, seed: int = 7):
+        self.songs = {c: s for c, s in songs.items() if weights.get(c, 0) > 0}
+        self.w = {c: weights[c] for c in self.songs}
+        self.target, self.max, self.spread = target, max_stretch, spread
+        W = sum(self.w.values())
+        self.ival = {c: W / w for c, w in self.w.items()}                  # slots between plays
+        tw: dict[str, float] = collections.defaultdict(float)
+        aw: dict[str, float] = collections.defaultdict(float)
+        for c, s in self.songs.items():
+            tw[s.tkey] += self.w[c]
+            for a in s.akeys:
+                aw[a] += self.w[c]
+        self.tival = {k: W / v for k, v in tw.items()}
+        self.aival = {k: W / v for k, v in aw.items()}
+        avg = sum(s.play_len(False) * self.w[c] for c, s in self.songs.items()) / W
+        self.per_hour = target / avg
+        import random
+        rnd = random.Random(seed)
+        # a staggered start, so the first pass doesn't open with every hit at once
+        self.last = {c: -rnd.random() * self.ival[c] for c in self.songs}
+        self.tlast: dict[str, float] = {}
+        self.alast: dict[str, float] = {}
+        self.pos = 0
+        self.wrap: int | None = None          # slots in the set, once known: the loop's seam is checked too
+        self.first: dict[str, int] = {}       # first play in the kept pass of each song, title and artist
+        self.used: collections.Counter = collections.Counter()
+        self.dropped_by_hour: list[list[dict]] = []
+
+    def due(self, c: str) -> float:
+        return self.priority(c, self.pos)
+
+    def allowed(self, s: Song, hour: list[Song], pos: int, factor: float) -> bool:
+        if any(s.clashes(h) for h in hour):
+            return False
+        gap = max(self.per_hour * 0.75, 1.0)
+        keys = [("s:" + s.cart, self.last.get(s.cart), factor * self.ival[s.cart])]
+        keys.append(("t:" + s.tkey, self.tlast.get(s.tkey), max(gap, factor * self.tival[s.tkey])))
+        keys += [("a:" + a, self.alast.get(a), max(gap, factor * self.aival[a])) for a in s.akeys]
+        for key, last, need in keys:
+            if last is not None and pos - last < need:
+                return False
+            if self.wrap and key in self.first and self.first[key] + self.wrap - pos < need:
+                return False                  # too close to its first play when the set loops round
+        return True
+
+    def ranked(self, hour: list[Song], pos: int) -> list[str]:
+        """Songs allowed in the next slot, most overdue first; separations eased only if nothing fits."""
+        f = self.spread
+        while True:
+            c = [k for k, s in self.songs.items() if self.allowed(s, hour, pos, f)]
+            if c or f < 0.05:
+                return sorted(c, key=lambda k: -self.priority(k, pos))
+            f *= 0.8
+
+    def priority(self, k: str, pos: int) -> float:
+        """How overdue a song is, weighted by how overdue its title and its artist are."""
+        s = self.songs[k]
+        song = (pos - self.last[k]) / self.ival[k]
+        title = min(3.0, (pos - self.tlast.get(s.tkey, -1e9)) / self.tival[s.tkey])
+        artist = min(min(3.0, (pos - self.alast.get(a, -1e9)) / self.aival[a]) for a in s.akeys)
+        return song * (title * artist) ** 0.5
+
+    def _commit(self, c: str) -> None:
+        s = self.songs[c]
+        if self.wrap:
+            for key in ["s:" + c, "t:" + s.tkey] + ["a:" + a for a in s.akeys]:
+                self.first.setdefault(key, self.pos)
+        self.last[c] = self.pos
+        self.tlast[s.tkey] = self.pos
+        for a in s.akeys:
+            self.alast[a] = self.pos
+        self.pos += 1
+
+    def _state(self):
+        return dict(self.last), dict(self.tlast), dict(self.alast), self.pos, dict(self.first)
+
+    def _restore(self, st) -> None:
+        self.last, self.tlast, self.alast, self.pos = dict(st[0]), dict(st[1]), dict(st[2]), st[3]
+        self.first = dict(st[4])
+
+    def _ending(self, picked: list[str], seg: float, pool: list[str], left: float, longest: float):
+        """One or two songs that end the hour on the mark, or None. Prefers a small tempo change,
+        then the most overdue songs."""
+        lo, hi = self.target * (1 - self.max), self.target * (1 + self.max)
+        snug = self.target * self.max * 0.6
+        score = lambda total, due: (abs(total - self.target) > snug, -due)
+        best = None
+        if left <= longest:
+            for c in pool:
+                total = seg + self.songs[c].play_len(True)
+                if lo <= total <= hi:
+                    k = score(total, self.due(c))
+                    if best is None or k < best[0]:
+                        best = (k, [c])
+        if left <= 2 * longest:
+            top = pool[:40]
+            for x in top:
+                sx = self.songs[x]
+                if left > longest + sx.play_len(False):
+                    continue
+                for y in top:
+                    sy = self.songs[y]
+                    if y == x or sx.clashes(sy):
+                        continue
+                    total = seg + sx.play_len(False) + sy.play_len(True)
+                    if lo <= total <= hi:
+                        k = score(total, (self.due(x) + self.due(y)) / 2)
+                        if best is None or k < best[0]:
+                            best = (k, [x, y])
+        return best[1] if best else None
+
+    def plan_hour(self) -> list[dict]:
+        lo = self.target * (1 - self.max)
+        longest = max(s.play_len(True) for s in self.songs.values())
+        picked: list[str] = []
+        segs: list[float] = []
+        states = []                                                        # state before each pick, to back up
+        skip: list[set] = [set()]                                          # songs tried and abandoned per slot
+        for _ in range(2000):
+            seg = sum(segs)
+            pool = [c for c in self.ranked([self.songs[c] for c in picked], self.pos) if c not in skip[-1]]
+            end = self._ending(picked, seg, pool, self.target - seg, longest) if pool else None
+            if end:
+                for c in end:
+                    picked.append(c); self._commit(c)
+                return [{"song": self.songs[c], "note": f"rotation {self.songs[c].type}".strip()} for c in picked]
+            fits = [k for k in pool if seg + self.songs[k].play_len(False) < lo]
+            if fits:
+                states.append(self._state())
+                picked.append(fits[0]); segs.append(self.songs[fits[0]].play_len(False))
+                self._commit(fits[0])
+                skip.append(set())
+                continue
+            if not picked:
+                break
+            # stuck: take back the last song and try the next one in its place
+            self._restore(states.pop())
+            c = picked.pop(); segs.pop(); skip.pop()
+            skip[-1].add(c)
+        raise RuntimeError("can't fill the hour: add songs to the rotation or widen --max-stretch")
+
+    @staticmethod
+    def length(items):
+        return Planner.length(items)
+
+    def rate(self, items) -> float:
+        return Planner.length(items) / self.target
+
+    def plan(self, n_hours: int) -> list[list[dict]]:
+        for _ in range(n_hours):                                          # warm-up pass, thrown away
+            self.plan_hour()
+        self.wrap = self.pos                                              # about as many slots again
+        start = self.pos
+        out = [self.plan_hour() for _ in range(n_hours)]
+        self.wrap = None
+        self.used = collections.Counter(it["song"].cart for h in out for it in h)
+        self.dropped_by_hour = [[] for _ in out]
+        return out
+
+    @staticmethod
+    def spacing(plan: list[list[dict]], min_plays: int = 4) -> dict[str, tuple[float, float]]:
+        """For songs, titles and artists with min_plays or more: the tightest and the widest gap
+        between plays (around the loop), as a share of even spacing. 1.0/1.0 would be perfect."""
+        flat = [it["song"] for h in plan for it in h]
+        n = len(flat)
+        out = {}
+        for name, keys in (("song", lambda s: [s.cart]), ("title", lambda s: [s.tkey]), ("artist", lambda s: s.akeys)):
+            at: dict[str, list[int]] = collections.defaultdict(list)
+            for i, s in enumerate(flat):
+                for k in keys(s):
+                    at[k].append(i)
+            lo, hi = 1.0, 1.0
+            for idx in at.values():
+                if len(idx) >= min_plays:
+                    gaps = [(b - a) % n or n for a, b in zip(idx, idx[1:] + idx[:1])]
+                    lo, hi = min(lo, min(gaps) * len(idx) / n), max(hi, max(gaps) * len(idx) / n)
+            out[name] = (round(lo, 2), round(hi, 2))
+        return out
+
+
+def plan_rotation(songs, weights, target, max_stretch, spread=0.7, n_hours=24, tries=12):
+    """Plans the set from several starting points and keeps the most evenly spaced one."""
+    best = None
+    for seed in range(1, tries + 1):
+        p = RotationPlanner(songs, weights, target, max_stretch, spread, seed=seed)
+        try:
+            plan = p.plan(n_hours)
+        except RuntimeError:
+            continue
+        sp = RotationPlanner.spacing(plan)
+        score = sum(hi - lo for lo, hi in sp.values()) + 2 * max(hi for _, hi in sp.values())
+        if best is None or score < best[0]:
+            best = (score, p, plan, sp)
+    if best is None:
+        raise RuntimeError("can't fill the hours: add songs to the rotation or widen --max-stretch")
+    return best[1], best[2], best[3]
 
 
 # ------------------------------------------------------------------ rendering
@@ -411,8 +650,18 @@ def write_cues(items, path, start_mark: float, rate: float, title: str) -> None:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="python -m onair.mixdown", description=__doc__.split("\n\n")[0])
-    p.add_argument("--music", required=True, help="folder of song files named 'CART Artist - Title.ext'")
-    p.add_argument("--log", required=True, help="music log CSV (onair format: Air Time, Song ID, ..., Type)")
+    p.add_argument("--music", required=True, action="append",
+                   help="folder of song files named 'CART ...' (repeat for more folders; the first wins)")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--log", help="music log CSV to follow (onair format: Air Time, Song ID, ..., Type)")
+    src.add_argument("--rotation", help="rotation CSV (Cart, Artist, Title, Category, Weight): build the hours "
+                                        "from it, every title and artist spread evenly across the set")
+    p.add_argument("--set-hours", type=int, default=24, help="hours to build from a rotation (default 24)")
+    p.add_argument("--tries", type=int, default=12,
+                   help="with --rotation: plans to try, keeping the most evenly spaced (default 12)")
+    p.add_argument("--spread", type=float, default=0.7,
+                   help="with --rotation: least gap between plays of a title or artist, as a share of its "
+                        "even spacing (default 0.7)")
     p.add_argument("--library-csv", help="optional CSV with Cart, Artist, Title, Type (overrides file names)")
     p.add_argument("--out", required=True, help="folder for the hour files and cue sheets")
     p.add_argument("--name", default="Mixdown", help='file name prefix, e.g. "Christmas 24x7"')
@@ -438,12 +687,25 @@ def main(argv=None) -> int:
         p.error("the end mark must be well after the start mark")
     os.makedirs(a.out, exist_ok=True)
 
-    print(f"Library: {a.music}")
-    songs = load_library(a.music, a.library_csv, os.path.join(a.out, ".mixdown-analysis.json"))
-    print(f"  {len(songs)} songs")
-    log = load_log(a.log)
-    planner = Planner(songs, target, a.max_stretch / 100)
-    plan = planner.plan(log, hours)
+    print(f"Library: {'; '.join(a.music)}")
+    cache = os.path.join(a.out, ".mixdown-analysis.json")
+    if a.rotation:
+        rot = load_rotation(a.rotation)
+        songs = load_library(a.music, a.library_csv, cache, info=rot, only=set(rot))
+        missing = sorted(set(rot) - set(songs))
+        if missing:
+            print(f"  not found in the music folders: {', '.join(missing)}")
+        print(f"  {len(songs)} rotation songs")
+        planner, plan, sp = plan_rotation(songs, {c: r["weight"] for c, r in rot.items()}, target,
+                                          a.max_stretch / 100, a.spread, a.set_hours, a.tries)
+        hours = list(range(a.set_hours))
+        print("  spacing (tightest-widest gap, 1.0 = perfectly even): "
+              + ", ".join(f"{k}s {lo:.2f}-{hi:.2f}" for k, (lo, hi) in sp.items()))
+    else:
+        songs = load_library(a.music, a.library_csv, cache)
+        print(f"  {len(songs)} songs")
+        planner = Planner(songs, target, a.max_stretch / 100)
+        plan = planner.plan(load_log(a.log), hours)
 
     only = None
     if a.render:
@@ -462,11 +724,12 @@ def main(argv=None) -> int:
                                a.ceiling_db, a.fade)
             info["secs"] = round(time.time() - t0, 1)
         write_cues(items, os.path.join(a.out, label + " cue sheet.csv"), start_mark, rate, label)
-        changes = collections.Counter(it["note"].split(":")[0] for it in items if it["note"] != "from playlist")
+        changes = collections.Counter(it["note"].split(":")[0] for it in items
+                                      if it["note"] != "from playlist" and not it["note"].startswith("rotation"))
         if planner.dropped_by_hour[n - 1]:
             changes["dropped to fit"] = len(planner.dropped_by_hour[n - 1])
-        print(f"{label}: log hour {h:02d}, {len(items)} songs, tempo {100 * (1 / rate - 1):+.2f}% "
-              f"({', '.join(f'{v} {k}' for k, v in changes.items()) or 'as logged'})"
+        print(f"{label}: {'' if a.rotation else f'log hour {h:02d}, '}{len(items)} songs, tempo {100 * (1 / rate - 1):+.2f}% "
+              f"({', '.join(f'{v} {k}' for k, v in changes.items()) or ('from rotation' if a.rotation else 'as logged')})"
               + (f", peak {info['peak_db']} dBFS, {info['secs']} s" if info else ""))
         for i, it in enumerate(items):
             s = it["song"]

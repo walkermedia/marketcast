@@ -142,7 +142,7 @@ For example, with a start mark of 06:00 and an end mark of 59:50:
 
 ## Hour mixdown (finished hour files)
 
-`python -m onair.mixdown` renders a music log to finished hour files, for other
+`python -m onair.mixdown` renders a music log, or a rotation, to finished hour files, for other
 automation systems to play. It does what the hour format does live: each file is the
 music from :06:00 to :59:50, exactly 53:50 long, so it airs after the news hole and
 ends on the legal ID.
@@ -161,6 +161,21 @@ python -m onair.mixdown --music "I:/WTIC/onair/music/Christmas" \
   are split, so "Rod Stewart & Michael Buble" counts as a Michael Buble song. A song
   that breaks this, or isn't in the library, is replaced by one of the same type that
   has played least in the set.
+- **Or build the hours from a rotation** instead of a log: `--rotation` names a CSV of
+  Cart, Artist, Title, Category, Weight (weight = how often, relative to the others).
+  Every slot takes the most overdue song, so a song of weight 6 comes round three
+  times as often as one of weight 2, evenly spaced; titles (any version) and artists
+  (any credit) are spaced the same way, kept at least `--spread` (0.7) of their even
+  spacing apart and never twice in an hour, across the loop from the last hour back
+  to the first as well. Several plans are tried (`--tries 12`) and the most even kept;
+  the run prints how even it came out. `--music` can be given more than once, and only
+  the rotation's songs are analysed, so a big library costs nothing extra.
+
+  ```
+  python -m onair.mixdown --music "I:/CORP/Dropbox/MNX" --music "I:/WTIC/onair/music/Christmas" \
+      --rotation "I:/Christmas 24x7/Christmas 24x7 rotation.csv" \
+      --out "I:/Christmas 24x7" --name "Christmas 24x7" --max-stretch 2
+  ```
 - **Timing.** Songs segue at onair's markers and the outgoing song fades away over
   `--fade` seconds (default 3); cold endings play out. If an hour is more than
   `--max-stretch` (2.5 %) off, songs are added or dropped; then every song is sped
