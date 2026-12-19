@@ -140,6 +140,39 @@ For example, with a start mark of 06:00 and an end mark of 59:50:
   An imported log should already put its hour starts at :06:00 (soft) with about 53:50 of
   music per hour.
 
+## Hour mixdown (finished hour files)
+
+`python -m onair.mixdown` renders a music log to finished hour files, for other
+automation systems to play. It does what the hour format does live: each file is the
+music from :06:00 to :59:50, exactly 53:50 long, so it airs after the news hole and
+ends on the legal ID.
+
+```
+python -m onair.mixdown --music "I:/WTIC/onair/music/Christmas" \
+    --log "I:/WTIC/onair/logs/WTIC-20261216.csv" \
+    --library-csv "I:/WTIC/onair/WTIC Christmas library.csv" \
+    --out "I:/Christmas 24x7" --name "Christmas 24x7"
+```
+
+- **Follows the log**, hour by hour (`--hours 0-23`, in that order). Songs are found
+  by the cart number at the front of the file name.
+- **No repeats.** No title or artist plays twice in an hour, and no hour starts with the
+  title or artist that ended the one before (the set is treated as a loop). Credits
+  are split, so "Rod Stewart & Michael Buble" counts as a Michael Buble song. A song
+  that breaks this, or isn't in the library, is replaced by one of the same type that
+  has played least in the set.
+- **Timing.** Songs segue at onair's markers and the outgoing song fades away over
+  `--fade` seconds (default 3); cold endings play out. If an hour is more than
+  `--max-stretch` (2.5 %) off, songs are added or dropped; then every song is sped
+  up or slowed down by the same small amount, at the same pitch, so the last song ends
+  exactly on :59:50.
+- **Level.** Each song is levelled (`--target-db`, about -14 LUFS for the hour) and a
+  true-peak limiter holds the mix under `--ceiling-db` (-1.2 dBTP).
+- **Output**: `<name> Hour 01.wav` … (16-bit stereo, 44.1 kHz), a cue sheet per hour
+  and `<name> playlist.csv` with what changed and why. `--plan-only` writes just the
+  cue sheets; `--render 3,7` re-renders only those hours. Song analysis is cached, so
+  later runs start at once. Change the marks with `--start` / `--end`.
+
 ## Icecast stream
 
 Settings > Icecast stream sends the program to an Icecast 2 server as a source client, at the
